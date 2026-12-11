@@ -10,7 +10,7 @@ REQUIRED_ENV = {
     "ACS_CONNECTION_STRING": "endpoint=https://acs.example.com/;accesskey=test-acs-secret",
     "VOICE_LIVE_ENDPOINT": "https://voice-live.example.com",
     "VOICE_LIVE_API_KEY": "test-voice-live-secret",
-    "VOICE_LIVE_MODEL": "gpt-4o-realtime",
+    "VOICE_LIVE_MODEL": "gpt-realtime-mini",
     "VOICE_LIVE_VOICE": "en-US-AvaNeural",
     "PUBLIC_BASE_URL": "https://receptionist.example.com",
 }
@@ -40,3 +40,8 @@ def full_env(clean_env: pytest.MonkeyPatch) -> pytest.MonkeyPatch:
 @pytest.fixture
 def settings(full_env: pytest.MonkeyPatch) -> Settings:
     return Settings()
+
+
+@pytest.fixture
+def anyio_backend() -> str:
+    return "asyncio"

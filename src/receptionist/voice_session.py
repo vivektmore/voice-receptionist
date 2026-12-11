@@ -1,0 +1,517 @@
+"""The voice conversation: one Voice Live session per call, behind a small protocol.
+
+`VoiceSession` is what the call orchestrator talks to. `AzureVoiceLiveSession` implements it
+over the Azure Voice Live WebSocket (through the `azure-ai-voicelive` SDK, which handles the
+URL, API version and `api-key` header); the test suite has a scripted fake.
+
+The wire format lives in pure functions, testable without a network: `build_session_update`
+and the other `*_event` builders make the client events, and `ServerEventParser` maps server
+events to `VoiceEvent`s. The session class only moves those dicts over the connection.
+
+Event shapes follow the Voice Live API reference, version 2026-04-10. The API key is a
+`SecretStr` until the moment it is handed to the SDK, and never appears in logs or errors.
+"""
+
+import argparse
+import base64
+import json
+import logging
+import sys
+import time
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
+from dataclasses import dataclass, field
+from typing import Any, Literal, Protocol
+
+import anyio
+from azure.ai.voicelive.aio import ConnectionClosed, connect
+from azure.core.credentials import AzureKeyCredential
+from azure.core.exceptions import AzureError
+from pydantic import BaseModel, ConfigDict, Field
+from tenacity import AsyncRetrying, retry_if_exception_type, stop_after_attempt, wait_exponential
+
+from receptionist.clinic import load_clinic
+from receptionist.config import Settings, load_settings
+from receptionist.mcp_server import FunctionSpec, tool_specs
+from receptionist.prompts import render_system_prompt
+
+logger = logging.getLogger(__name__)
+
+VOICE_LIVE_API_VERSION = "2026-04-10"
+SAMPLE_RATE_HZ = 24_000  # PCM16 mono, both directions
+CONNECT_ATTEMPTS = 3
+CONNECT_BUDGET_SECONDS = 5.0
+TRANSFER_TOOL = "transfer_to_front_desk"
+
+
+# --- Events the session yields ------------------------------------------------------------
+
+
+@dataclass(frozen=True, slots=True)
+class AudioOut:
+    """Agent speech to play to the caller: PCM16, 24 kHz, mono."""
+
+    pcm16: bytes
+
+
+@dataclass(frozen=True, slots=True)
+class FunctionCall:
+    """The model wants a tool run; answer with `send_function_result(call_id, ...)`."""
+
+    call_id: str
+    name: str
+    arguments: dict[str, Any]
+
+
+@dataclass(frozen=True, slots=True)
+class UserTranscript:
+    """What the caller said; partial while `final` is false."""
+
+    text: str
+    final: bool
+
+
+@dataclass(frozen=True, slots=True)
+class AgentTranscript:
+    """What the agent said in one response."""
+
+    text: str
+
+
+@dataclass(frozen=True, slots=True)
+class SpeechStarted:
+    """The caller started speaking: stop playing agent audio (barge-in)."""
+
+
+@dataclass(frozen=True, slots=True)
+class TurnLatency:
+    """Time from the end of the caller's speech to the first agent audio of the reply."""
+
+    ms: int
+
+
+@dataclass(frozen=True, slots=True)
+class Usage:
+    """Tokens one response used, for the call's cost."""
+
+    input_audio_tokens: int
+    output_audio_tokens: int
+    text_tokens: int
+
+
+@dataclass(frozen=True, slots=True)
+class SessionError:
+    """The service reported an error, or the connection was lost."""
+
+    message: str
+
+
+type VoiceEvent = (
+    AudioOut
+    | FunctionCall
+    | UserTranscript
+    | AgentTranscript
+    | SpeechStarted
+    | TurnLatency
+    | Usage
+    | SessionError
+)
+
+
+class VoiceSession(Protocol):
+    """One live voice conversation."""
+
+    async def send_audio(self, pcm16: bytes) -> None:
+        """Send caller audio: PCM16, 24 kHz, mono."""
+        ...
+
+    def events(self) -> AsyncIterator[VoiceEvent]:
+        """Events until the session ends."""
+        ...
+
+    async def send_function_result(self, call_id: str, output: dict[str, Any]) -> None:
+        """Answer a `FunctionCall`; the agent goes on once every pending call is answered."""
+        ...
+
+    async def say(self, text: str) -> None:
+        """Have the agent speak exactly `text`."""
+        ...
+
+    async def close(self) -> None: ...
+
+
+class VoiceLiveUnavailable(Exception):
+    """Voice Live could not be reached within the retry budget."""
+
+
+# --- The handoff tool ---------------------------------------------------------------------
+
+
+class TransferRequest(BaseModel):
+    """Arguments of `transfer_to_front_desk`."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    reason: Literal["emergency", "asked_for_person", "cannot_help"] = Field(
+        description="emergency: pain, swelling, bleeding or an injury; asked_for_person: the "
+        "caller asked for a person; cannot_help: you cannot help or a tool keeps failing."
+    )
+    summary: str = Field(
+        min_length=1,
+        max_length=300,
+        description="One sentence for the front desk on what the caller needs, without "
+        "their date of birth.",
+    )
+    urgency: Literal["routine", "urgent"] = Field(
+        description="urgent for an emergency, otherwise routine."
+    )
+
+
+def session_tools() -> list[FunctionSpec]:
+    """Everything the agent may call: the clinic tools plus the handoff to a person."""
+    transfer: FunctionSpec = {
+        "type": "function",
+        "name": TRANSFER_TOOL,
+        "description": (
+            "Hand the call to the clinic's front desk. Use it when the caller mentions pain, "
+            "swelling, bleeding or an injury (reason emergency, urgency urgent), asks for a "
+            "person (asked_for_person), or when you cannot help (cannot_help). Tell the "
+            "caller you are connecting them first."
+        ),
+        "parameters": TransferRequest.model_json_schema(),
+    }
+    return [*tool_specs(), transfer]
+
+
+# --- Client events (pure) -----------------------------------------------------------------
+
+
+def build_session_update(
+    *, instructions: str, voice: str, tools: Sequence[FunctionSpec]
+) -> dict[str, Any]:
+    """The `session.update` event that configures a call: audio formats, turn detection with
+    barge-in, caller transcription, the voice, the instructions and the tools."""
+    return {
+        "type": "session.update",
+        "session": {
+            "modalities": ["text", "audio"],
+            "instructions": instructions,
+            "voice": {"name": voice, "type": "azure-standard"},
+            "input_audio_format": "pcm16",
+            "input_audio_sampling_rate": SAMPLE_RATE_HZ,
+            "output_audio_format": "pcm16",
+            "turn_detection": {
+                "type": "azure_semantic_vad",
+                "interrupt_response": True,
+                "create_response": True,
+            },
+            "input_audio_noise_reduction": {"type": "azure_deep_noise_suppression"},
+            "input_audio_echo_cancellation": {"type": "server_echo_cancellation"},
+            "input_audio_transcription": {"model": "azure-speech", "language": "en"},
+            "tools": [dict(tool) for tool in tools],
+            "tool_choice": "auto",
+        },
+    }
+
+
+def audio_append_event(pcm16: bytes) -> dict[str, Any]:
+    return {"type": "input_audio_buffer.append", "audio": base64.b64encode(pcm16).decode("ascii")}
+
+
+def function_output_event(call_id: str, output: Mapping[str, Any]) -> dict[str, Any]:
+    return {
+        "type": "conversation.item.create",
+        "item": {"type": "function_call_output", "call_id": call_id, "output": json.dumps(output)},
+    }
+
+
+def response_create_event() -> dict[str, Any]:
+    return {"type": "response.create"}
+
+
+def say_event(text: str) -> dict[str, Any]:
+    """A response that speaks `text` word for word (a pre-generated assistant message)."""
+    return {
+        "type": "response.create",
+        "response": {
+            "pre_generated_assistant_message": {
+                "type": "message",
+                "role": "assistant",
+                "content": [{"type": "text", "text": text}],
+            }
+        },
+    }
+
+
+# --- Server events (pure) -----------------------------------------------------------------
+
+
+@dataclass
+class ServerEventParser:
+    """Maps Voice Live server events to `VoiceEvent`s.
+
+    It keeps one piece of state: when the caller last stopped speaking, to time the agent's
+    reply. Function calls are reported once their response is done, as the Voice Live
+    function-calling guide does, and only if the response completed (a caller who barges in
+    cancels it).
+    """
+
+    _speech_stopped_at: float | None = field(default=None, init=False)
+
+    def feed(self, event: Mapping[str, Any], now: float) -> list[VoiceEvent]:
+        """The events `event`, received at monotonic time `now` (seconds), stands for."""
+        match event.get("type"):
+            case "response.audio.delta":
+                return [*self._latency(now), AudioOut(base64.b64decode(event.get("delta", "")))]
+            case "input_audio_buffer.speech_started":
+                self._speech_stopped_at = None
+                return [SpeechStarted()]
+            case "input_audio_buffer.speech_stopped":
+                self._speech_stopped_at = now
+                return []
+            case "conversation.item.input_audio_transcription.delta":
+                return [UserTranscript(str(event.get("delta", "")), final=False)]
+            case "conversation.item.input_audio_transcription.completed":
+                return [UserTranscript(str(event.get("transcript", "")), final=True)]
+            case "response.audio_transcript.done":
+                return [AgentTranscript(str(event.get("transcript", "")))]
+            case "response.done":
+                return _response_done(event.get("response") or {})
+            case "error":
+                message = (event.get("error") or {}).get("message")
+                return [SessionError(str(message or "Unknown Voice Live error."))]
+            case _:
+                return []
+
+    def _latency(self, now: float) -> list[VoiceEvent]:
+        if self._speech_stopped_at is None:
+            return []
+        elapsed = now - self._speech_stopped_at
+        self._speech_stopped_at = None
+        return [TurnLatency(ms=round(elapsed * 1000))]
+
+
+def _response_done(response: Mapping[str, Any]) -> list[VoiceEvent]:
+    events: list[VoiceEvent] = []
+    status = response.get("status")
+    if status == "failed":
+        error = (response.get("status_details") or {}).get("error") or {}
+        events.append(SessionError(str(error.get("message") or "The response failed.")))
+    if status == "completed":
+        events.extend(
+            FunctionCall(
+                call_id=str(item.get("call_id")),
+                name=str(item.get("name")),
+                arguments=_arguments(item.get("arguments")),
+            )
+            for item in response.get("output") or []
+            if item.get("type") == "function_call"
+            and item.get("status", "completed") == "completed"
+        )
+    usage = response.get("usage")
+    if usage:
+        inputs = usage.get("input_token_details") or {}
+        outputs = usage.get("output_token_details") or {}
+        events.append(
+            Usage(
+                input_audio_tokens=int(inputs.get("audio_tokens", 0)),
+                output_audio_tokens=int(outputs.get("audio_tokens", 0)),
+                text_tokens=int(inputs.get("text_tokens", 0)) + int(outputs.get("text_tokens", 0)),
+            )
+        )
+    return events
+
+
+def _arguments(raw: object) -> dict[str, Any]:
+    """The call's JSON arguments; unreadable ones become `{}`, so the tool reports which are
+    missing and the model can try again."""
+    try:
+        parsed = json.loads(str(raw))
+    except ValueError:
+        parsed = None
+    if isinstance(parsed, dict):
+        return parsed
+    logger.warning("Voice Live sent function arguments that are not a JSON object")
+    return {}
+
+
+# --- The Azure session --------------------------------------------------------------------
+
+
+class VoiceLiveConnection(Protocol):
+    """The part of the SDK's connection this module uses."""
+
+    async def send(self, event: Mapping[str, Any]) -> None: ...
+
+    async def recv_bytes(self) -> bytes: ...
+
+    async def close(self) -> None: ...
+
+
+type Connector = Callable[[], Awaitable[VoiceLiveConnection]]
+
+
+def sdk_connector(settings: Settings) -> Connector:
+    """Opens a Voice Live WebSocket with the SDK, authenticated by the `api-key` header."""
+
+    async def open_connection() -> VoiceLiveConnection:
+        # The SDK logs every received message at DEBUG level, audio and transcripts included.
+        logging.getLogger("azure.ai.voicelive").setLevel(logging.INFO)
+        manager = connect(
+            endpoint=settings.voice_live_endpoint,
+            credential=AzureKeyCredential(settings.voice_live_api_key.get_secret_value()),
+            model=settings.voice_live_model,
+            api_version=VOICE_LIVE_API_VERSION,
+        )
+        # The manager's exit only closes the connection, which `close()` does too.
+        return await manager.__aenter__()
+
+    return open_connection
+
+
+class AzureVoiceLiveSession:
+    """A `VoiceSession` over Azure Voice Live. Use `async with` or call `open()` first."""
+
+    def __init__(
+        self,
+        settings: Settings,
+        *,
+        instructions: str | None = None,
+        connect: Connector | None = None,
+        sleep: Callable[[float], Awaitable[None]] = anyio.sleep,
+        clock: Callable[[], float] = time.monotonic,
+        connect_budget_seconds: float = CONNECT_BUDGET_SECONDS,
+    ) -> None:
+        self._voice = settings.voice_live_voice
+        self._instructions = instructions or render_system_prompt(load_clinic())
+        self._connect = connect or sdk_connector(settings)
+        self._sleep = sleep
+        self._clock = clock
+        self._budget = connect_budget_seconds
+        self._parser = ServerEventParser()
+        self._connection: VoiceLiveConnection | None = None
+        self._closed = False
+        self._pending_calls: set[str] = set()
+
+    def __repr__(self) -> str:
+        state = "open" if self._connection and not self._closed else "not open"
+        return f"AzureVoiceLiveSession(voice={self._voice!r}, {state})"
+
+    async def __aenter__(self) -> "AzureVoiceLiveSession":
+        await self.open()
+        return self
+
+    async def __aexit__(self, *_exc: object) -> None:
+        await self.close()
+
+    async def open(self) -> None:
+        """Connect and configure the session: 3 tries, backing off 0.5 s then 1 s, all within
+        the time budget (5 s by default)."""
+        retrying = AsyncRetrying(
+            stop=stop_after_attempt(CONNECT_ATTEMPTS),
+            wait=wait_exponential(multiplier=0.5, max=2),
+            retry=retry_if_exception_type((AzureError, OSError)),
+            sleep=self._sleep,
+            reraise=True,
+        )
+        try:
+            with anyio.fail_after(self._budget):
+                async for attempt in retrying:
+                    with attempt:
+                        self._connection = await self._connect_and_configure()
+        except (AzureError, OSError, TimeoutError) as exc:
+            logger.error("Voice Live connection failed: %s", type(exc).__name__)
+            raise VoiceLiveUnavailable("Voice Live could not be reached.") from None
+
+    async def _connect_and_configure(self) -> VoiceLiveConnection:
+        update = build_session_update(
+            instructions=self._instructions, voice=self._voice, tools=session_tools()
+        )
+        connection = await self._connect()
+        try:
+            await connection.send(update)
+        except BaseException:
+            await connection.close()
+            raise
+        return connection
+
+    async def send_audio(self, pcm16: bytes) -> None:
+        await self._send(audio_append_event(pcm16))
+
+    async def events(self) -> AsyncIterator[VoiceEvent]:
+        connection = self._open_connection()
+        while True:
+            try:
+                raw = await connection.recv_bytes()
+            except ConnectionClosed:
+                return
+            except AzureError as exc:
+                logger.error("Voice Live connection lost: %s", type(exc).__name__)
+                yield SessionError("The Voice Live connection was lost.")
+                return
+            try:
+                event = json.loads(raw)
+            except ValueError:
+                event = None
+            if not isinstance(event, dict):
+                logger.warning("Ignored a Voice Live message that is not a JSON object")
+                continue
+            for voice_event in self._parser.feed(event, self._clock()):
+                if isinstance(voice_event, FunctionCall):
+                    self._pending_calls.add(voice_event.call_id)
+                yield voice_event
+
+    async def send_function_result(self, call_id: str, output: dict[str, Any]) -> None:
+        await self._send(function_output_event(call_id, output))
+        self._pending_calls.discard(call_id)
+        if not self._pending_calls:
+            await self._send(response_create_event())
+
+    async def say(self, text: str) -> None:
+        await self._send(say_event(text))
+
+    async def close(self) -> None:
+        if self._connection is not None and not self._closed:
+            self._closed = True
+            await self._connection.close()
+
+    async def _send(self, event: Mapping[str, Any]) -> None:
+        await self._open_connection().send(event)
+
+    def _open_connection(self) -> VoiceLiveConnection:
+        if self._connection is None or self._closed:
+            raise RuntimeError("The Voice Live session is not open.")
+        return self._connection
+
+
+# --- Manual check against the real service (never run in CI) ------------------------------
+
+SMOKE_WAIT_SECONDS = 15.0
+
+
+async def smoke(session: AzureVoiceLiveSession, wait_seconds: float = SMOKE_WAIT_SECONDS) -> int:
+    """Open a session, send 1 s of silence, ask for a short reply and print the first event."""
+    async with session:
+        await session.send_audio(bytes(2 * SAMPLE_RATE_HZ))
+        await session.say("This is a connection check.")
+        with anyio.move_on_after(wait_seconds):
+            async for event in session.events():
+                print(f"First event: {type(event).__name__}")
+                return 0
+    print(f"No event within {wait_seconds:.0f} s.")
+    return 1
+
+
+def main(argv: Sequence[str] | None = None) -> None:
+    """`uv run python -m receptionist.voice_session --smoke` (needs real Voice Live keys)."""
+    parser = argparse.ArgumentParser(prog="python -m receptionist.voice_session")
+    parser.add_argument("--smoke", action="store_true", help="check the Voice Live connection")
+    args = parser.parse_args(argv)
+    if not args.smoke:
+        parser.error("nothing to do; pass --smoke")
+    settings = load_settings()
+    session = AzureVoiceLiveSession(settings, connect=sdk_connector(settings))
+    sys.exit(anyio.run(smoke, session))
+
+
+if __name__ == "__main__":  # pragma: no cover
+    main()

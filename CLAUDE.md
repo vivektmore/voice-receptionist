@@ -9,7 +9,7 @@ Swanvik Dental Studio is a fictional dental clinic used as the reference busines
 - Setup: `uv sync`
 - Test: `uv run pytest`
 - Lint: `uv run ruff check .`
-- Type-check: `uv run mypy src`
+- Type-check: `uv run mypy src tests/unit/test_voice_session_protocol.py` (the test file holds the check that the fake voice session matches its protocol)
 - Run locally: `docker compose up` (copy `.env.example` to `.env` first)
 - Migrate: `uv run alembic upgrade head` (start the database first with `docker compose up -d db`)
 - Seed synthetic data: `uv run python scripts/seed.py` (replaces providers, patients and appointments)
@@ -23,3 +23,5 @@ Swanvik Dental Studio is a fictional dental clinic used as the reference busines
 - Clinic tools live in `src/receptionist/tools.py` with the shape `(session, settings, call_id, req)`; run each call through `tools.run_tool` so a failed call still commits its one `audit_log` row. Move and cancel return a preview with a confirm token first and act only when called again with that token.
 - Book, move and cancel need the `identity_token` that `find_patient` (one match on full name and date of birth) or `register_patient` returned for that `patient_id` in the same call; another patient's appointment reads as not found.
 - Tool errors are the `DomainError` subclasses in `src/receptionist/errors.py`; their `message` is safe to show the agent.
+- The voice agent's system prompt is `src/receptionist/prompts/system.md`, filled only from `clinic.yaml` and today's date; never put caller text in it.
+- Talk to Voice Live through `VoiceSession` (`src/receptionist/voice_session.py`); tests use `tests/fakes/fake_voice_session.py` and never call Azure. Manual check with real keys: `uv run python -m receptionist.voice_session --smoke`.

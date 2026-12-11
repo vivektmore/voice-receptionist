@@ -36,7 +36,7 @@ jobs:
         run: uv run ruff format --check .
 
       - name: Type-check
-        run: uv run mypy src
+        run: uv run mypy src tests/unit/test_voice_session_protocol.py
 
       - name: Test with coverage gate
         run: uv run pytest --cov --cov-report=term-missing
