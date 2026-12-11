@@ -31,6 +31,7 @@ from tenacity import AsyncRetrying, retry_if_exception_type, stop_after_attempt,
 
 from receptionist.clinic import load_clinic
 from receptionist.config import Settings, load_settings
+from receptionist.log_setup import configure_logging
 from receptionist.mcp_server import FunctionSpec, tool_specs
 from receptionist.prompts import render_system_prompt
 
@@ -40,6 +41,7 @@ VOICE_LIVE_API_VERSION = "2026-04-10"
 SAMPLE_RATE_HZ = 24_000  # PCM16 mono, both directions
 CONNECT_ATTEMPTS = 3
 CONNECT_BUDGET_SECONDS = 5.0
+CLOSE_TIMEOUT_SECONDS = 2.0
 TRANSFER_TOOL = "transfer_to_front_desk"
 
 
@@ -297,16 +299,7 @@ def _response_done(response: Mapping[str, Any]) -> list[VoiceEvent]:
         error = (response.get("status_details") or {}).get("error") or {}
         events.append(SessionError(str(error.get("message") or "The response failed.")))
     if status == "completed":
-        events.extend(
-            FunctionCall(
-                call_id=str(item.get("call_id")),
-                name=str(item.get("name")),
-                arguments=_arguments(item.get("arguments")),
-            )
-            for item in response.get("output") or []
-            if item.get("type") == "function_call"
-            and item.get("status", "completed") == "completed"
-        )
+        events.extend(_function_calls(response.get("output") or []))
     usage = response.get("usage")
     if usage:
         inputs = usage.get("input_token_details") or {}
@@ -319,6 +312,25 @@ def _response_done(response: Mapping[str, Any]) -> list[VoiceEvent]:
             )
         )
     return events
+
+
+def _function_calls(output: Sequence[Mapping[str, Any]]) -> list[VoiceEvent]:
+    """The completed function calls in a response's output. A call without a `call_id` or
+    `name` cannot be answered, so it is reported as one `SessionError` instead."""
+    calls: list[VoiceEvent] = []
+    malformed = False
+    for item in output:
+        if item.get("type") != "function_call" or item.get("status", "completed") != "completed":
+            continue
+        call_id, name = item.get("call_id"), item.get("name")
+        if not (isinstance(call_id, str) and call_id and isinstance(name, str) and name):
+            malformed = True
+            continue
+        calls.append(FunctionCall(call_id, name, _arguments(item.get("arguments"))))
+    if malformed:
+        logger.warning("Voice Live sent a function call without a call_id or name")
+        return [SessionError("Voice Live sent a function call without a call_id or name."), *calls]
+    return calls
 
 
 def _arguments(raw: object) -> dict[str, Any]:
@@ -354,8 +366,7 @@ def sdk_connector(settings: Settings) -> Connector:
     """Opens a Voice Live WebSocket with the SDK, authenticated by the `api-key` header."""
 
     async def open_connection() -> VoiceLiveConnection:
-        # The SDK logs every received message at DEBUG level, audio and transcripts included.
-        logging.getLogger("azure.ai.voicelive").setLevel(logging.INFO)
+        # `configure_logging()` keeps the SDK from logging message contents.
         manager = connect(
             endpoint=settings.voice_live_endpoint,
             credential=AzureKeyCredential(settings.voice_live_api_key.get_secret_value()),
@@ -430,7 +441,10 @@ class AzureVoiceLiveSession:
         try:
             await connection.send(update)
         except BaseException:
-            await connection.close()
+            # Shielded: when the time budget runs out the send is cancelled, and an unshielded
+            # close would be cancelled too, leaving the socket open.
+            with anyio.move_on_after(CLOSE_TIMEOUT_SECONDS, shield=True):
+                await connection.close()
             raise
         return connection
 
@@ -438,13 +452,22 @@ class AzureVoiceLiveSession:
         await self._send(audio_append_event(pcm16))
 
     async def events(self) -> AsyncIterator[VoiceEvent]:
+        """Events until the session ends. After our own `close()` they end quietly; a
+        connection the service closes or drops ends them with a `SessionError`."""
         connection = self._open_connection()
         while True:
             try:
                 raw = await connection.recv_bytes()
-            except ConnectionClosed:
+            except ConnectionClosed as exc:
+                if self._closed:
+                    return
+                # The close reason may echo service details; the code is enough.
+                logger.error("Voice Live connection closed by the service: code %s", exc.code)
+                yield SessionError("The Voice Live connection was lost.")
                 return
             except AzureError as exc:
+                if self._closed:
+                    return
                 logger.error("Voice Live connection lost: %s", type(exc).__name__)
                 yield SessionError("The Voice Live connection was lost.")
                 return
@@ -455,12 +478,20 @@ class AzureVoiceLiveSession:
             if not isinstance(event, dict):
                 logger.warning("Ignored a Voice Live message that is not a JSON object")
                 continue
-            for voice_event in self._parser.feed(event, self._clock()):
-                if isinstance(voice_event, FunctionCall):
-                    self._pending_calls.add(voice_event.call_id)
+            voice_events = self._parser.feed(event, self._clock())
+            # All function calls of a response arrive in its one `response.done`. Register them
+            # all before yielding any, so a consumer that answers each call as it arrives does
+            # not start the next response after the first result.
+            self._pending_calls.update(
+                voice_event.call_id
+                for voice_event in voice_events
+                if isinstance(voice_event, FunctionCall)
+            )
+            for voice_event in voice_events:
                 yield voice_event
 
     async def send_function_result(self, call_id: str, output: dict[str, Any]) -> None:
+        """Send the result; the next response starts once every pending call has one."""
         await self._send(function_output_event(call_id, output))
         self._pending_calls.discard(call_id)
         if not self._pending_calls:
@@ -496,6 +527,9 @@ async def smoke(session: AzureVoiceLiveSession, wait_seconds: float = SMOKE_WAIT
         with anyio.move_on_after(wait_seconds):
             async for event in session.events():
                 print(f"First event: {type(event).__name__}")
+                if isinstance(event, SessionError):
+                    print(f"Voice Live reported an error: {event.message}")
+                    return 1
                 return 0
     print(f"No event within {wait_seconds:.0f} s.")
     return 1
@@ -508,6 +542,7 @@ def main(argv: Sequence[str] | None = None) -> None:
     args = parser.parse_args(argv)
     if not args.smoke:
         parser.error("nothing to do; pass --smoke")
+    configure_logging()
     settings = load_settings()
     session = AzureVoiceLiveSession(settings, connect=sdk_connector(settings))
     sys.exit(anyio.run(smoke, session))

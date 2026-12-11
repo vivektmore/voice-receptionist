@@ -235,6 +235,23 @@ def test_function_call_without_a_status_counts_as_completed(parser: ServerEventP
     )
 
 
+@pytest.mark.parametrize("missing", ["call_id", "name"])
+def test_function_call_without_an_id_or_name_is_a_session_error(
+    parser: ServerEventParser, missing: str
+) -> None:
+    broken = _function_call_item("call_1", "find_patient", "{}", "completed")
+    del broken[missing]
+    valid = _function_call_item("call_2", "find_patient", "{}", "completed")
+
+    events = parser.feed(_response_done([broken, valid]), now=1.0)
+
+    assert events[:2] == [
+        SessionError("Voice Live sent a function call without a call_id or name."),
+        FunctionCall(call_id="call_2", name="find_patient", arguments={}),
+    ]
+    assert len([event for event in events if isinstance(event, FunctionCall)]) == 1
+
+
 def test_response_without_usage_reports_none(parser: ServerEventParser) -> None:
     event = {"type": "response.done", "response": {"status": "completed", "output": []}}
 

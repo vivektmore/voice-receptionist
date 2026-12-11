@@ -10,6 +10,7 @@ from starlette.routing import Route
 from receptionist import mcp_server
 from receptionist.config import Settings, load_settings
 from receptionist.db import make_engine
+from receptionist.log_setup import configure_logging
 
 
 def create_app(settings: Settings, engine: Engine | None = None) -> FastAPI:
@@ -44,4 +45,5 @@ def create_app(settings: Settings, engine: Engine | None = None) -> FastAPI:
 
 def build_app() -> FastAPI:
     """ASGI factory for uvicorn (`--factory`): reads settings at startup, not import."""
+    configure_logging()
     return create_app(load_settings())

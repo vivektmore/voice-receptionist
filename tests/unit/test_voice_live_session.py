@@ -26,19 +26,27 @@ pytestmark = pytest.mark.anyio
 
 
 class FakeConnection:
-    """Records sent events and replays scripted server messages."""
+    """Records sent events and replays scripted server messages. Once the script runs out it
+    waits, like an open socket, until `close()`; then it reports a normal close."""
 
     def __init__(
         self,
         incoming: list[Mapping[str, Any] | bytes | Exception] | None = None,
         failed_sends: int = 0,
+        sends_hang: bool = False,
+        error_after_close: Exception | None = None,
     ) -> None:
         self.sent: list[dict[str, Any]] = []
         self.incoming = list(incoming or [])
         self.failed_sends = failed_sends
+        self.sends_hang = sends_hang
+        self.error_after_close = error_after_close or ConnectionClosed(1000, "closed")
         self.closed = 0
+        self._closed_event = anyio.Event()
 
     async def send(self, event: Mapping[str, Any]) -> None:
+        if self.sends_hang:
+            await anyio.sleep_forever()
         if self.failed_sends:
             self.failed_sends -= 1
             raise AzureError("send failed")
@@ -46,7 +54,8 @@ class FakeConnection:
 
     async def recv_bytes(self) -> bytes:
         if not self.incoming:
-            raise ConnectionClosed(1000, "closed")
+            await self._closed_event.wait()
+            raise self.error_after_close
         item = self.incoming.pop(0)
         if isinstance(item, Exception):
             raise item
@@ -55,7 +64,9 @@ class FakeConnection:
         return json.dumps(item).encode()
 
     async def close(self) -> None:
+        await anyio.lowlevel.checkpoint()  # a real close awaits the socket
         self.closed += 1
+        self._closed_event.set()
 
 
 class Connector:
@@ -159,7 +170,9 @@ async def test_session_sends_audio_speech_and_results(settings: Settings) -> Non
 
 
 async def test_next_response_waits_for_every_pending_result(settings: Settings) -> None:
-    connection = FakeConnection([_function_call_done("call_1", "call_2")])
+    connection = FakeConnection(
+        [_function_call_done("call_1", "call_2"), ConnectionClosed(1000, "")]
+    )
     session = _session(settings, Connector(connection))
     await session.open()
 
@@ -177,15 +190,83 @@ async def test_next_response_waits_for_every_pending_result(settings: Settings) 
     ]
 
 
-async def test_events_end_when_the_connection_closes(settings: Settings) -> None:
+async def test_results_answered_as_each_call_arrives_still_start_one_response(
+    settings: Settings,
+) -> None:
+    connection = FakeConnection([_function_call_done("call_1", "call_2")])
+    session = _session(settings, Connector(connection))
+    answered: list[str] = []
+
+    async with session:
+        async for event in session.events():
+            if isinstance(event, FunctionCall):
+                await session.send_function_result(event.call_id, {"ok": True})
+                answered.append(event.call_id)
+                if len(answered) == 2:
+                    break
+
+    assert answered == ["call_1", "call_2"]
+    sent = connection.sent[1:]
+    assert [event["type"] for event in sent] == [
+        "conversation.item.create",
+        "conversation.item.create",
+        "response.create",
+    ]
+    assert [event["item"]["call_id"] for event in sent[:2]] == ["call_1", "call_2"]
+
+
+async def test_unreadable_messages_are_skipped(settings: Settings) -> None:
     audio = {"type": "response.audio.delta", "delta": base64.b64encode(b"\x07").decode()}
-    connection = FakeConnection([audio, b"not json", b"[1]", {"type": "session.updated"}])
+    connection = FakeConnection(
+        [audio, b"not json", b"[1]", {"type": "session.updated"}, ConnectionClosed(1006, "")]
+    )
     session = _session(settings, Connector(connection))
     await session.open()
 
     events = [event async for event in session.events()]
 
+    assert events == [AudioOut(b"\x07"), SessionError("The Voice Live connection was lost.")]
+
+
+@pytest.mark.parametrize("code", [1000, 1006, 1011])
+async def test_a_connection_the_service_drops_ends_events_with_an_error(
+    settings: Settings, caplog: pytest.LogCaptureFixture, code: int
+) -> None:
+    audio = {"type": "response.audio.delta", "delta": base64.b64encode(b"\x07").decode()}
+    connection = FakeConnection([audio, ConnectionClosed(code, "reason-text")])
+    session = _session(settings, Connector(connection))
+    await session.open()
+
+    events = [event async for event in session.events()]
+
+    assert events == [AudioOut(b"\x07"), SessionError("The Voice Live connection was lost.")]
+    assert f"code {code}" in caplog.text
+    assert "reason-text" not in caplog.text
+
+
+@pytest.mark.parametrize(
+    "error_after_close", [ConnectionClosed(1000, "closed"), AzureError("socket closed")]
+)
+async def test_closing_the_session_ends_events_quietly(
+    settings: Settings, caplog: pytest.LogCaptureFixture, error_after_close: Exception
+) -> None:
+    audio = {"type": "response.audio.delta", "delta": base64.b64encode(b"\x07").decode()}
+    connection = FakeConnection([audio], error_after_close=error_after_close)
+    session = _session(settings, Connector(connection))
+    await session.open()
+    events: list[Any] = []
+
+    async def consume() -> None:
+        events.extend([event async for event in session.events()])
+
+    with anyio.fail_after(2):
+        async with anyio.create_task_group() as tasks:
+            tasks.start_soon(consume)
+            await anyio.wait_all_tasks_blocked()
+            await session.close()
+
     assert events == [AudioOut(b"\x07")]
+    assert "lost" not in caplog.text
 
 
 async def test_a_broken_connection_ends_events_with_an_error(settings: Settings) -> None:
@@ -252,6 +333,18 @@ async def test_connect_gives_up_after_three_tries(settings: Settings) -> None:
     assert settings.voice_live_api_key.get_secret_value() not in str(raised.value)
 
 
+async def test_a_configuration_cut_off_by_the_time_budget_still_closes_the_connection(
+    settings: Settings,
+) -> None:
+    connection = FakeConnection(sends_hang=True)
+    session = _session(settings, Connector(connection), connect_budget_seconds=0.05)
+
+    with anyio.fail_after(2), pytest.raises(VoiceLiveUnavailable):
+        await session.open()
+
+    assert connection.closed == 1
+
+
 async def test_connect_gives_up_when_the_time_budget_runs_out(settings: Settings) -> None:
     async def hang() -> FakeConnection:
         await anyio.sleep_forever()
@@ -315,8 +408,18 @@ async def test_smoke_check_fails_without_events(
 ) -> None:
     session = _session(settings, Connector(FakeConnection()))
 
-    assert await voice_session.smoke(session) == 1
+    assert await voice_session.smoke(session, wait_seconds=0.05) == 1
     assert "No event" in capsys.readouterr().out
+
+
+async def test_smoke_check_fails_when_the_first_event_is_an_error(
+    settings: Settings, capsys: pytest.CaptureFixture[str]
+) -> None:
+    connection = FakeConnection([{"type": "error", "error": {"message": "Bad model"}}])
+    session = _session(settings, Connector(connection))
+
+    assert await voice_session.smoke(session) == 1
+    assert "Voice Live reported an error: Bad model" in capsys.readouterr().out
 
 
 def test_main_requires_the_smoke_flag() -> None:
