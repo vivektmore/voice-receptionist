@@ -20,9 +20,13 @@ differs by resource region.
   training and hosting.
 - **Caller transcription:** `azure-speech`, language `en`.
 - **Turns:** `azure_semantic_vad` with `interrupt_response: true` and `create_response: true`
-  (server-side turn detection with barge-in; the reference documents `interrupt_response` for
-  the Azure semantic detectors), plus `azure_deep_noise_suppression` and
-  `server_echo_cancellation`.
+  (server-side turn detection with barge-in), plus `azure_deep_noise_suppression` and
+  `server_echo_cancellation`. The semantic detector judges the end of a turn by what the
+  caller said, not by volume alone, so a caller who pauses while reading out a date of birth
+  or a member ID is less likely to be cut off. It also offers `remove_filler_words` (not set
+  yet), which stops fillers such as "uh" and "mm" from interrupting the agent. The how-to guide's turn detection table
+  also lists `interrupt_response` as "Only available with type `azure_semantic_vad` and
+  `azure_semantic_vad_multilingual`".
 - **Audio:** `pcm16` at 24 kHz mono in both directions.
 - **API:** version `2026-04-10`, pinned in code.
 - **Client:** the official `azure-ai-voicelive` SDK (typed, `py.typed`), used only to open the
@@ -41,14 +45,18 @@ differs by resource region.
   regions, including `eastus` and `westus`; the fallback if the realtime model is unavailable.
 - Lite models (`gpt-4.1-nano`, `gpt-5-nano`, `phi4-mm-realtime`, `microsoft-realtime-flash-1`):
   cheapest, but too risky for the identity and confirmation steps.
-- `server_vad`: the default detector; the how-to guide lists `interrupt_response` only for the
-  Azure semantic detectors, so barge-in is configured with `azure_semantic_vad`.
+- `server_vad`: the default detector, which "detects start and end of speech based on audio
+  volume". The SDK's `ServerVad` model has an `interrupt_response` field too, so barge-in may
+  work with it, but the guide does not document that, and a volume-only end of turn suits
+  callers reading out numbers less well.
 - A bare `websockets` client: works, but would re-implement the SDK's URL building and
   authentication for no gain.
 
 ## Consequences
 - Cost per call is measured from the token usage in each `response.done` and published, not
   estimated here: prices are on the Azure pricing page, not in this record.
+- Cached input tokens are not counted separately: `Usage` reports audio and text tokens only,
+  so a cost estimate that prices cached tokens at a lower rate may drift from the bill.
 - With Global processing scope, speech and model inference may run outside the resource's
   region. All data in this project is synthetic.
 - Revisit when the evaluation shows quality problems, when measured cost or latency is too
