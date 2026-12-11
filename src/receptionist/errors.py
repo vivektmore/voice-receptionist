@@ -44,6 +44,14 @@ class AppointmentNotFound(DomainError):
         super().__init__("No booked appointment matches.")
 
 
+class IdentityNotVerified(DomainError):
+    def __init__(self) -> None:
+        super().__init__(
+            "The caller is not verified for this patient; confirm their full name and date of "
+            "birth with find_patient first."
+        )
+
+
 class InvalidConfirmToken(DomainError):
     def __init__(self) -> None:
         super().__init__(

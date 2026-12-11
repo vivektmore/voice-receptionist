@@ -20,6 +20,7 @@ from tool_support import (
     move,
     preview_token,
     run,
+    verified,
 )
 
 from receptionist import tools
@@ -47,11 +48,11 @@ def test_every_tool_call_writes_audit_row(
     engine: Engine, settings: Settings, clinic: Clinic
 ) -> None:
     availability(engine, settings, AvailabilityRequest(type_code="checkup", day=TUESDAY))
-    find(engine, settings, FindPatientRequest(full_name="Jane Doe", date_of_birth=DOB))
+    match = find(engine, settings, FindPatientRequest(full_name="Jane Doe", date_of_birth=DOB))
     register = RegisterPatientRequest(
         full_name="Lee Park", date_of_birth=DOB, phone="2125550111", idempotency_key="r1"
     )
-    run(engine, lambda s: tools.register_patient(s, settings, None, register))
+    registered = run(engine, lambda s: tools.register_patient(s, settings, None, register))
     booked = book(engine, settings, clinic.patient_id, local(TUESDAY, 10), "b1")
     token = preview_token(move(engine, settings, booked.appointment_id, local(TUESDAY, 11)))
     move(engine, settings, booked.appointment_id, local(TUESDAY, 11), token=token)
@@ -79,11 +80,20 @@ def test_every_tool_call_writes_audit_row(
         ("book_appointment", "error:SlotUnavailable"),
     ]
     assert all(row.call_id is None for row in rows)
+    secrets = [token, match.identity_token, registered.identity_token]
     for row in rows:
-        assert "confirm_token" not in row.args
-        assert token not in str(row.args)
+        assert not {"confirm_token", "identity_token"} & row.args.keys()
+        assert not any(secret and secret in str(row.args) for secret in secrets)
         assert not {"full_name", "date_of_birth", "phone"} & row.args.keys()
+    assert rows[1].args == {"phone_given": False, "patient_id": clinic.patient_id}
+    assert rows[2].args == {
+        "idempotency_key": "r1",
+        "patient_id": registered.patient_id,
+        "created": True,
+    }
+    assert rows[3].args["appointment_id"] == booked.appointment_id
     assert rows[5].args == {
+        "patient_id": clinic.patient_id,
         "appointment_id": booked.appointment_id,
         "new_starts_at": local(TUESDAY, 11).astimezone(UTC).isoformat(),
         "confirmed": True,
@@ -100,6 +110,7 @@ def test_failed_tool_call_keeps_audit_row_and_rolls_back_its_writes(
         call_id = session.scalars(select(Call.id)).one()
     request = BookRequest(
         patient_id=clinic.patient_id,
+        identity_token=verified(settings, clinic.patient_id, call_id=call_id),
         type_code="checkup",
         starts_at=local(TUESDAY, 18),
         idempotency_key="late",
@@ -149,3 +160,12 @@ def test_domain_errors_carry_a_safe_message(
     assert caught.value.message == (
         "Appointments less than 24 hours away can only be changed by the front desk."
     )
+
+
+def test_lookups_that_match_no_one_record_no_patient(
+    engine: Engine, settings: Settings, clinic: Clinic
+) -> None:
+    find(engine, settings, FindPatientRequest(full_name="Nobody Here", date_of_birth=DOB))
+
+    [row] = audit_rows(engine)
+    assert (row.result_status, row.args) == ("not_found", {"phone_given": False})

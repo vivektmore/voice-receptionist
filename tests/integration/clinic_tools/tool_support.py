@@ -8,7 +8,7 @@ from zoneinfo import ZoneInfo
 from sqlalchemy import Engine, select
 from sqlalchemy.orm import Session
 
-from receptionist import tools
+from receptionist import identity, tools
 from receptionist.config import Settings
 from receptionist.db import (
     Appointment,
@@ -50,6 +50,18 @@ class Clinic:
     other_patient_id: int
 
 
+def verified(
+    settings: Settings, patient_id: int, *, call_id: int | None = None, now: datetime = NOW
+) -> str:
+    """An identity token for `patient_id`, as find_patient issues once name and birth date
+    match."""
+    return identity.issue(settings.access_key, patient_id, call_id, now)
+
+
+def owner(engine: Engine, appointment_id: int) -> int:
+    return appointment_row(engine, appointment_id).patient_id
+
+
 def run[T](engine: Engine, tool: Callable[[Session], T]) -> T:
     """Run one tool call in its own unit of work, as the server does."""
     return tools.run_tool(engine, tool)
@@ -82,6 +94,7 @@ def book(
 ) -> AppointmentOut:
     request = BookRequest(
         patient_id=patient_id,
+        identity_token=verified(settings, patient_id),
         type_code=type_code,
         starts_at=start,
         provider_id=provider_id,
@@ -127,8 +140,13 @@ def move(
     token: str | None = None,
     now: datetime = NOW,
     call_id: int | None = None,
+    patient_id: int | None = None,
 ) -> Preview | AppointmentOut:
+    """Move as `patient_id`, verified in this call; by default the appointment's own patient."""
+    patient_id = owner(engine, appointment_id) if patient_id is None else patient_id
     request = MoveRequest(
+        patient_id=patient_id,
+        identity_token=verified(settings, patient_id, call_id=call_id, now=now),
         appointment_id=appointment_id,
         new_starts_at=new_start,
         confirm_token=token,
@@ -144,8 +162,13 @@ def cancel(
     *,
     token: str | None = None,
     now: datetime = NOW,
+    patient_id: int | None = None,
 ) -> Preview | AppointmentOut:
+    """Cancel as `patient_id`, verified; by default the appointment's own patient."""
+    patient_id = owner(engine, appointment_id) if patient_id is None else patient_id
     request = CancelRequest(
+        patient_id=patient_id,
+        identity_token=verified(settings, patient_id, now=now),
         appointment_id=appointment_id,
         confirm_token=token,
         idempotency_key="cancel-1",

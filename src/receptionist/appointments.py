@@ -1,4 +1,5 @@
-"""Appointment operations behind the tools: availability, book, move and cancel.
+"""Appointment operations behind the tools: availability and booking, plus the shared
+helpers that `changes` (move and cancel) uses.
 
 Rules come from `scheduling`; this module loads bookings, applies them and formats results.
 Appointment writes first take a Postgres transaction-level advisory lock (`SCHEDULE_LOCK`)
@@ -6,17 +7,16 @@ and only then read bookings, so concurrent writes are serialised and each sees t
 before it; with a handful of providers the contention is negligible.
 """
 
-from datetime import UTC, date, datetime, time, timedelta
+from datetime import date, datetime, time, timedelta
 
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
-from receptionist import confirm, scheduling
+from receptionist import identity, scheduling
 from receptionist.clinic import CLINIC_TZ
 from receptionist.config import Settings
 from receptionist.db import Appointment, AppointmentTypeCode, Patient, Provider
 from receptionist.errors import (
-    AppointmentNotFound,
     IdempotencyConflict,
     PatientNotFound,
     RuleViolation,
@@ -26,9 +26,6 @@ from receptionist.models import (
     AppointmentOut,
     AvailabilityRequest,
     BookRequest,
-    CancelRequest,
-    MoveRequest,
-    Preview,
     SlotOut,
     normalize_name,
 )
@@ -36,7 +33,6 @@ from receptionist.models import (
 MAX_SLOTS = 5
 FALLBACK_DAYS = 3
 SCHEDULE_LOCK = 4_101
-CANCEL_TARGET = "cancel"
 TYPE_NAMES: dict[AppointmentTypeCode, str] = {
     "cleaning": "cleaning",
     "checkup": "checkup",
@@ -78,8 +74,12 @@ def availability(session: Session, req: AvailabilityRequest, now: datetime) -> l
     ]
 
 
-def book(session: Session, req: BookRequest, now: datetime) -> AppointmentOut:
-    """Book a visit; a repeated idempotency key returns the appointment it booked."""
+def book(
+    session: Session, settings: Settings, call_id: int | None, req: BookRequest, now: datetime
+) -> AppointmentOut:
+    """Book a visit for a verified caller; a repeated idempotency key returns the appointment
+    it booked."""
+    identity.verify(settings.access_key, req.identity_token, req.patient_id, call_id, now)
     lock(session, SCHEDULE_LOCK)
     earlier = session.scalar(
         select(Appointment).where(Appointment.idempotency_key == req.idempotency_key)
@@ -94,7 +94,7 @@ def book(session: Session, req: BookRequest, now: datetime) -> AppointmentOut:
         return appointment_out(session, earlier)
     if session.get(Patient, req.patient_id) is None:
         raise PatientNotFound
-    provider_id = _provider_for(session, req.type_code, req.starts_at, now, wanted=req.provider_id)
+    provider_id = provider_for(session, req.type_code, req.starts_at, now, wanted=req.provider_id)
     appointment = Appointment(
         patient_id=req.patient_id,
         provider_id=provider_id,
@@ -104,67 +104,6 @@ def book(session: Session, req: BookRequest, now: datetime) -> AppointmentOut:
         idempotency_key=req.idempotency_key,
     )
     session.add(appointment)
-    session.flush()
-    return appointment_out(session, appointment)
-
-
-def move(
-    session: Session, settings: Settings, call_id: int | None, req: MoveRequest, now: datetime
-) -> Preview | AppointmentOut:
-    """Without a token, a preview of the move; with the preview's token, the move."""
-    lock(session, SCHEDULE_LOCK)
-    appointment = session.get(Appointment, req.appointment_id)
-    if appointment is None or appointment.status != "booked":
-        raise AppointmentNotFound
-    if appointment.starts_at == req.new_starts_at:
-        return appointment_out(session, appointment)  # already there: a retried move
-    _require_changeable(appointment, now)
-    provider_id = _provider_for(
-        session,
-        appointment.type_code,
-        req.new_starts_at,
-        now,
-        prefer=appointment.provider_id,
-        moving=appointment.id,
-    )
-    # The token binds the time and provider read back, so a confirm cannot land elsewhere.
-    target = f"move:{req.new_starts_at.astimezone(UTC).isoformat()}:{provider_id}"
-    if req.confirm_token is None:
-        summary = (
-            f"Move {_described(session, appointment)} from {when(appointment.starts_at)} "
-            f"to {when(req.new_starts_at)}"
-        )
-        if provider_id != appointment.provider_id:
-            summary += f" with {_provider_name(session, provider_id)}"
-        token = confirm.issue(settings.access_key, appointment.id, target, call_id, now)
-        return Preview(confirm_token=token, summary=summary)
-    confirm.verify(settings.access_key, req.confirm_token, appointment.id, target, call_id, now)
-    length = appointment.ends_at - appointment.starts_at
-    appointment.starts_at, appointment.ends_at = req.new_starts_at, req.new_starts_at + length
-    appointment.provider_id = provider_id
-    session.flush()
-    return appointment_out(session, appointment)
-
-
-def cancel(
-    session: Session, settings: Settings, call_id: int | None, req: CancelRequest, now: datetime
-) -> Preview | AppointmentOut:
-    """Without a token, a preview of the cancellation; with the preview's token, cancel."""
-    lock(session, SCHEDULE_LOCK)
-    appointment = session.get(Appointment, req.appointment_id)
-    if appointment is None:
-        raise AppointmentNotFound
-    if appointment.status == "cancelled":
-        return appointment_out(session, appointment)  # already cancelled: a retried cancel
-    _require_changeable(appointment, now)
-    if req.confirm_token is None:
-        summary = f"Cancel {_described(session, appointment)} on {when(appointment.starts_at)}"
-        token = confirm.issue(settings.access_key, appointment.id, CANCEL_TARGET, call_id, now)
-        return Preview(confirm_token=token, summary=summary)
-    confirm.verify(
-        settings.access_key, req.confirm_token, appointment.id, CANCEL_TARGET, call_id, now
-    )
-    appointment.status = "cancelled"
     session.flush()
     return appointment_out(session, appointment)
 
@@ -184,7 +123,7 @@ def upcoming(session: Session, patient_id: int, now: datetime) -> list[Appointme
 
 
 def appointment_out(session: Session, appointment: Appointment) -> AppointmentOut:
-    provider = _provider_name(session, appointment.provider_id)
+    provider = provider_name(session, appointment.provider_id)
     summary = (
         f"{TYPE_NAMES[appointment.type_code].capitalize()} with {provider} "
         f"on {when(appointment.starts_at)}"
@@ -213,7 +152,7 @@ def lock(session: Session, key: int) -> None:
     session.execute(select(func.pg_advisory_xact_lock(key)))
 
 
-def _provider_for(
+def provider_for(
     session: Session,
     type_code: AppointmentTypeCode,
     start: datetime,
@@ -244,12 +183,6 @@ def _provider_for(
     return prefer if prefer in free else free[0]
 
 
-def _require_changeable(appointment: Appointment, now: datetime) -> None:
-    result = scheduling.can_change(appointment.starts_at, now)
-    if result != "ok":
-        raise RuleViolation(result)
-
-
 def _roster(session: Session) -> list[scheduling.Provider]:
     return [
         scheduling.Provider(p.id, p.name, p.role)
@@ -271,16 +204,7 @@ def _booked(
     ]
 
 
-def _described(session: Session, appointment: Appointment) -> str:
-    """E.g. "Jane Doe's checkup with Dr. Ada Lowell", so the caller hears whose visit it is."""
-    patient = session.get_one(Patient, appointment.patient_id)
-    return (
-        f"{patient.full_name}'s {TYPE_NAMES[appointment.type_code]} with "
-        f"{_provider_name(session, appointment.provider_id)}"
-    )
-
-
-def _provider_name(session: Session, provider_id: int) -> str:
+def provider_name(session: Session, provider_id: int) -> str:
     return session.get_one(Provider, provider_id).name
 
 

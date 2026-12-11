@@ -12,7 +12,8 @@ from pydantic import AfterValidator, AwareDatetime, BaseModel, ConfigDict, Strin
 
 from receptionist.db import AppointmentStatus, AppointmentTypeCode
 
-_US_PHONE = re.compile(r"^(?:\+?1)?(\d{3})(\d{3})(\d{4})$")
+# North American numbering: area and exchange codes never start with 0 or 1.
+_US_PHONE = re.compile(r"^(?:\+?1)?([2-9]\d{2})([2-9]\d{2})(\d{4})$")
 _PHONE_PUNCTUATION = re.compile(r"[\s().-]")
 
 
@@ -35,6 +36,9 @@ FullName = Annotated[
 Phone = Annotated[str, StringConstraints(max_length=32), AfterValidator(normalize_phone)]
 IdempotencyKey = Annotated[str, StringConstraints(min_length=1, max_length=200)]
 ConfirmToken = Annotated[str, StringConstraints(max_length=200)]
+# Optional in the schema so a missing token is refused as an unverified caller (and audited)
+# rather than as a malformed request.
+IdentityToken = Annotated[str, StringConstraints(max_length=200)] | None
 
 
 class _Model(BaseModel):
@@ -62,6 +66,7 @@ class RegisterPatientRequest(_Model):
 
 class BookRequest(_Model):
     patient_id: int
+    identity_token: IdentityToken = None
     type_code: AppointmentTypeCode
     starts_at: AwareDatetime
     provider_id: int | None = None
@@ -69,6 +74,8 @@ class BookRequest(_Model):
 
 
 class MoveRequest(_Model):
+    patient_id: int
+    identity_token: IdentityToken = None
     appointment_id: int
     new_starts_at: AwareDatetime
     confirm_token: ConfirmToken | None = None
@@ -76,6 +83,8 @@ class MoveRequest(_Model):
 
 
 class CancelRequest(_Model):
+    patient_id: int
+    identity_token: IdentityToken = None
     appointment_id: int
     confirm_token: ConfirmToken | None = None
     idempotency_key: IdempotencyKey
@@ -100,17 +109,24 @@ class AppointmentOut(_Model):
 
 
 class PatientMatch(_Model):
-    """`patient_id` and `upcoming` are set only when exactly one patient matches."""
+    """`patient_id`, `identity_token` and `upcoming` are set only when exactly one patient
+    matches. Pass the token with that patient_id to book, move or cancel in this call."""
 
     status: Literal["found", "not_found", "ambiguous"]
     patient_id: int | None = None
+    identity_token: str | None = None
     upcoming: list[AppointmentOut] = []
 
 
 class PatientOut(_Model):
+    """`phone` is the number just registered; for an existing patient (`created` false) the
+    number on file is not read back."""
+
     patient_id: int
     full_name: str
-    phone: str
+    phone: str | None
+    created: bool
+    identity_token: str
 
 
 class Preview(_Model):

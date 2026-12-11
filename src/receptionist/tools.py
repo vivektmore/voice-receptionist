@@ -3,13 +3,19 @@
 Every tool has the shape `(session, settings, call_id, req) -> result` and runs inside the
 caller's unit of work; `call_id` is None for calls that do not come from a phone or browser
 call. `now` is a keyword for tests; it defaults to the current time. The work itself is in
-`appointments` and `patients`, which apply the rules in `scheduling`.
+`appointments`, `changes` and `patients`, which apply the rules in `scheduling`.
+
+Identity: a caller is matched by full name and birth date before any booking or change.
+`find_patient` (exactly one match) and `register_patient` return an identity token for that
+patient in this call; book, move and cancel require it with the same patient_id, and treat
+another patient's appointment as not found. Caller ID never stands in for it.
 
 Audit: each call writes exactly one `audit_log` row. The operation runs in a savepoint, so
 when it raises a `DomainError` its own writes are undone, the row is still written with
 status `error:<ErrorName>`, and the error is re-raised. Callers must commit despite domain
-errors for that row to persist: `run_tool` does. Audit args hold ids, times and request keys,
-never names, birth dates, phone numbers or confirm tokens.
+errors for that row to persist: `run_tool` does. Audit args hold ids (including the patient
+matched or registered and the appointment booked), times and request keys, never names,
+birth dates, phone numbers, identity tokens or confirm tokens.
 
 Idempotency: a booking stores its key, and repeating it returns the same appointment. Move
 and cancel are idempotent by state: repeating a confirmed move or cancel finds the change
@@ -24,7 +30,7 @@ from typing import Any
 from sqlalchemy import Engine
 from sqlalchemy.orm import Session
 
-from receptionist import appointments, patients
+from receptionist import appointments, changes, patients
 from receptionist.config import Settings
 from receptionist.db import AuditLog, session_scope
 from receptionist.errors import DomainError
@@ -46,7 +52,11 @@ from receptionist.models import (
 def run_tool[T](engine: Engine, tool: Callable[[Session], T]) -> T:
     """Run one tool call as one unit of work, keeping its audit row when it fails.
 
-    A `DomainError` is re-raised only after the transaction has committed.
+    A `DomainError` is re-raised only after the transaction has committed. Callers (the MCP
+    server, the call orchestrator) must call every tool through this, or a failed call's
+    audit row is rolled back with it. With `call_id` None (MCP), identity and confirm tokens
+    are not tied to a phone call: one issued in any such session is accepted in another until
+    it expires.
     """
     with session_scope(engine) as session:
         try:
@@ -86,17 +96,32 @@ def find_patient(
     """Match on full name and birth date; a phone number only tells namesakes apart."""
     args = {"phone_given": req.phone is not None}
     return audited(
-        session, call_id, "find_patient", args, lambda: patients.find(session, req, _at(now))
+        session,
+        call_id,
+        "find_patient",
+        args,
+        lambda: patients.find(session, settings, call_id, req, _at(now)),
+        outcome=lambda match: {} if match.patient_id is None else {"patient_id": match.patient_id},
     )
 
 
 def register_patient(
-    session: Session, settings: Settings, call_id: int | None, req: RegisterPatientRequest
+    session: Session,
+    settings: Settings,
+    call_id: int | None,
+    req: RegisterPatientRequest,
+    *,
+    now: datetime | None = None,
 ) -> PatientOut:
     """Add a new patient; an existing name and birth date returns that patient."""
     args = {"idempotency_key": req.idempotency_key}
     return audited(
-        session, call_id, "register_patient", args, lambda: patients.register(session, req)
+        session,
+        call_id,
+        "register_patient",
+        args,
+        lambda: patients.register(session, settings, call_id, req, _at(now)),
+        outcome=lambda patient: {"patient_id": patient.patient_id, "created": patient.created},
     )
 
 
@@ -108,6 +133,7 @@ def book_appointment(
     *,
     now: datetime | None = None,
 ) -> AppointmentOut:
+    """Book a visit for the patient the identity token was issued for."""
     args = {
         "patient_id": req.patient_id,
         "type_code": req.type_code,
@@ -120,7 +146,8 @@ def book_appointment(
         call_id,
         "book_appointment",
         args,
-        lambda: appointments.book(session, req, _at(now)),
+        lambda: appointments.book(session, settings, call_id, req, _at(now)),
+        outcome=lambda booked: {"appointment_id": booked.appointment_id},
     )
 
 
@@ -134,6 +161,7 @@ def move_appointment(
 ) -> Preview | AppointmentOut:
     """Without a token: a preview to read back. With the preview's token: the move."""
     args = {
+        "patient_id": req.patient_id,
         "appointment_id": req.appointment_id,
         "new_starts_at": _iso(req.new_starts_at),
         "confirmed": req.confirm_token is not None,
@@ -144,7 +172,7 @@ def move_appointment(
         call_id,
         "move_appointment",
         args,
-        lambda: appointments.move(session, settings, call_id, req, _at(now)),
+        lambda: changes.move(session, settings, call_id, req, _at(now)),
     )
 
 
@@ -158,6 +186,7 @@ def cancel_appointment(
 ) -> Preview | AppointmentOut:
     """Without a token: a preview to read back. With the preview's token: the cancellation."""
     args = {
+        "patient_id": req.patient_id,
         "appointment_id": req.appointment_id,
         "confirmed": req.confirm_token is not None,
         "idempotency_key": req.idempotency_key,
@@ -167,7 +196,7 @@ def cancel_appointment(
         call_id,
         "cancel_appointment",
         args,
-        lambda: appointments.cancel(session, settings, call_id, req, _at(now)),
+        lambda: changes.cancel(session, settings, call_id, req, _at(now)),
     )
 
 
@@ -177,15 +206,21 @@ def audited[T](
     tool: str,
     args: dict[str, Any],
     operation: Callable[[], T],
+    *,
+    outcome: Callable[[T], dict[str, Any]] | None = None,
 ) -> T:
-    """Run `operation` in a savepoint and write its one audit row, also when it fails."""
+    """Run `operation` in a savepoint and write its one audit row, also when it fails.
+
+    `outcome` adds ids from a successful result to the row's args (never personal data).
+    """
     try:
         with session.begin_nested():
             result = operation()
     except DomainError as exc:
         _audit(session, call_id, tool, args, f"error:{type(exc).__name__}")
         raise
-    _audit(session, call_id, tool, args, _status(result))
+    recorded = args if outcome is None else {**args, **outcome(result)}
+    _audit(session, call_id, tool, recorded, _status(result))
     return result
 
 

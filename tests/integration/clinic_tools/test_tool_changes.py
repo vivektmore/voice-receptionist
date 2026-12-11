@@ -204,11 +204,11 @@ def test_move_unknown_or_cancelled_appointment_raises_not_found(
     cancelled = add_appointment(engine, clinic, local(TUESDAY, 10), status="cancelled")
 
     with pytest.raises(AppointmentNotFound):
-        move(engine, settings, 9999, local(WEDNESDAY, 10))
+        move(engine, settings, 9999, local(WEDNESDAY, 10), patient_id=clinic.patient_id)
     with pytest.raises(AppointmentNotFound):
         move(engine, settings, cancelled, local(WEDNESDAY, 10))
     with pytest.raises(AppointmentNotFound):
-        cancel(engine, settings, 9999)
+        cancel(engine, settings, 9999, patient_id=clinic.patient_id)
 
 
 def test_move_preview_names_new_provider_when_own_is_busy(
@@ -227,3 +227,42 @@ def test_move_preview_names_new_provider_when_own_is_busy(
     result = move(engine, settings, appointment_id, target, token=preview.confirm_token)
     assert isinstance(result, AppointmentOut)
     assert result.provider_name == "Dr. Ada Lowell"
+
+
+def test_move_token_rejected_after_appointment_moved_elsewhere(
+    engine: Engine, settings: Settings, clinic: Clinic
+) -> None:
+    appointment_id = add_appointment(engine, clinic, local(TUESDAY, 10))
+    target = local(WEDNESDAY, 14, 30)
+    stale = preview_token(move(engine, settings, appointment_id, target))
+    elsewhere = local(WEDNESDAY, 9)
+    move(
+        engine,
+        settings,
+        appointment_id,
+        elsewhere,
+        token=preview_token(move(engine, settings, appointment_id, elsewhere)),
+    )
+
+    with pytest.raises(InvalidConfirmToken):
+        move(engine, settings, appointment_id, target, token=stale)
+    assert appointment_row(engine, appointment_id).starts_at == elsewhere
+
+
+def test_cancel_token_rejected_after_appointment_moved(
+    engine: Engine, settings: Settings, clinic: Clinic
+) -> None:
+    appointment_id = add_appointment(engine, clinic, local(TUESDAY, 10))
+    stale = preview_token(cancel(engine, settings, appointment_id))
+    elsewhere = local(WEDNESDAY, 9)
+    move(
+        engine,
+        settings,
+        appointment_id,
+        elsewhere,
+        token=preview_token(move(engine, settings, appointment_id, elsewhere)),
+    )
+
+    with pytest.raises(InvalidConfirmToken):
+        cancel(engine, settings, appointment_id, token=stale)
+    assert appointment_row(engine, appointment_id).status == "booked"

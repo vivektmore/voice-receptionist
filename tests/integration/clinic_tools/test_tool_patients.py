@@ -110,7 +110,11 @@ def test_register_new_patient_then_book_checkup(
     patient = run(engine, lambda s: tools.register_patient(s, settings, None, request))
     booked = book(engine, settings, patient.patient_id, local(TUESDAY, 14), "book-new")
 
-    assert (patient.full_name, patient.phone) == ("Priya Natarajan", "+1-212-555-0177")
+    assert (patient.full_name, patient.phone, patient.created) == (
+        "Priya Natarajan",
+        "+1-212-555-0177",
+        True,
+    )
     assert booked.type_code == "checkup"
     match = find(
         engine,
@@ -131,7 +135,8 @@ def test_register_existing_name_and_birth_date_returns_existing_patient(
     patient = run(engine, lambda s: tools.register_patient(s, settings, None, request))
 
     assert patient.patient_id == clinic.patient_id
-    assert patient.phone == "+1-212-555-0142"
+    assert (patient.full_name, patient.created) == ("Jane Doe", False)
+    assert patient.phone is None  # the number on file is never read back to a namesake
     with session_scope(engine) as session:
         assert session.scalar(select(func.count()).select_from(Patient)) == 2
 
@@ -151,9 +156,30 @@ def test_register_among_namesakes_uses_phone_and_never_guesses(
     assert register("646-555-0101") not in {clinic.patient_id, namesake}
 
 
-@pytest.mark.parametrize("phone", ["555-0142", "+44 20 7946 0958", "call me", "+1-212-555-01422"])
+@pytest.mark.parametrize(
+    "phone",
+    [
+        "555-0142",
+        "+44 20 7946 0958",
+        "call me",
+        "+1-212-555-01422",
+        "+1-012-555-0142",  # area codes never start with 0 or 1
+        "112-555-0142",
+        "212-055-0142",  # nor do exchange codes
+        "(212) 155-0142",
+    ],
+)
 def test_phone_must_be_a_us_number(phone: str) -> None:
     with pytest.raises(ValidationError):
         RegisterPatientRequest(
             full_name="Jane Doe", date_of_birth=DOB, phone=phone, idempotency_key="key"
         )
+
+
+@pytest.mark.parametrize("phone", ["2125550142", "1 (212) 555-0142", "+1.212.555.0142"])
+def test_phone_accepts_any_us_number_form(phone: str) -> None:
+    request = RegisterPatientRequest(
+        full_name="Jane Doe", date_of_birth=DOB, phone=phone, idempotency_key="key"
+    )
+
+    assert request.phone == "+1-212-555-0142"
