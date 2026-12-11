@@ -1,0 +1,159 @@
+"""Clinic tools against a real Postgres: find_patient and register_patient."""
+
+from datetime import date, timedelta
+
+import pytest
+from pydantic import ValidationError
+from sqlalchemy import Engine, func, select
+from tool_support import (
+    DOB,
+    NOW,
+    TUESDAY,
+    WEDNESDAY,
+    Clinic,
+    add_appointment,
+    add_namesake,
+    book,
+    find,
+    local,
+    run,
+)
+
+from receptionist import tools
+from receptionist.config import Settings
+from receptionist.db import (
+    Patient,
+    session_scope,
+)
+from receptionist.models import (
+    FindPatientRequest,
+    RegisterPatientRequest,
+)
+
+
+def test_find_patient_matches_name_case_and_spacing_and_lists_upcoming(
+    engine: Engine, settings: Settings, clinic: Clinic
+) -> None:
+    later = add_appointment(engine, clinic, local(WEDNESDAY, 10))
+    sooner = add_appointment(engine, clinic, local(TUESDAY, 10))
+    add_appointment(engine, clinic, local(TUESDAY, 11), status="cancelled")
+    add_appointment(engine, clinic, NOW - timedelta(days=7))
+
+    match = find(engine, settings, FindPatientRequest(full_name="  jane   DOE ", date_of_birth=DOB))
+
+    assert match.status == "found"
+    assert match.patient_id == clinic.patient_id
+    assert [appointment.appointment_id for appointment in match.upcoming] == [sooner, later]
+
+
+def test_find_patient_wrong_date_of_birth_is_not_found(
+    engine: Engine, settings: Settings, clinic: Clinic
+) -> None:
+    request = FindPatientRequest(full_name="Jane Doe", date_of_birth=date(1985, 6, 16))
+
+    match = find(engine, settings, request)
+
+    assert (match.status, match.patient_id, match.upcoming) == ("not_found", None, [])
+
+
+def test_find_patient_ambiguous_without_phone(
+    engine: Engine, settings: Settings, clinic: Clinic
+) -> None:
+    add_namesake(engine, "+1-917-555-0199")
+    add_appointment(engine, clinic, local(TUESDAY, 10))
+
+    match = find(engine, settings, FindPatientRequest(full_name="Jane Doe", date_of_birth=DOB))
+
+    assert (match.status, match.patient_id, match.upcoming) == ("ambiguous", None, [])
+
+
+def test_find_patient_ambiguous_resolved_by_phone(
+    engine: Engine, settings: Settings, clinic: Clinic
+) -> None:
+    namesake = add_namesake(engine, "+1-917-555-0199")
+    request = FindPatientRequest(full_name="Jane Doe", date_of_birth=DOB, phone="(917) 555-0199")
+
+    match = find(engine, settings, request)
+
+    assert (match.status, match.patient_id) == ("found", namesake)
+
+
+def test_find_patient_ambiguous_when_phone_matches_neither(
+    engine: Engine, settings: Settings, clinic: Clinic
+) -> None:
+    add_namesake(engine, "+1-917-555-0199")
+    request = FindPatientRequest(full_name="Jane Doe", date_of_birth=DOB, phone="646-555-0101")
+
+    assert find(engine, settings, request).status == "ambiguous"
+
+
+def test_find_patient_ambiguous_when_phone_matches_several(
+    engine: Engine, settings: Settings, clinic: Clinic
+) -> None:
+    add_namesake(engine, "+1-917-555-0199")
+    add_namesake(engine, "+1-917-555-0199")
+    request = FindPatientRequest(full_name="Jane Doe", date_of_birth=DOB, phone="917-555-0199")
+
+    assert find(engine, settings, request).status == "ambiguous"
+
+
+def test_register_new_patient_then_book_checkup(
+    engine: Engine, settings: Settings, clinic: Clinic
+) -> None:
+    request = RegisterPatientRequest(
+        full_name=" Priya  Natarajan ",
+        date_of_birth=date(1992, 3, 8),
+        phone="212.555.0177",
+        idempotency_key="register-1",
+    )
+
+    patient = run(engine, lambda s: tools.register_patient(s, settings, None, request))
+    booked = book(engine, settings, patient.patient_id, local(TUESDAY, 14), "book-new")
+
+    assert (patient.full_name, patient.phone) == ("Priya Natarajan", "+1-212-555-0177")
+    assert booked.type_code == "checkup"
+    match = find(
+        engine,
+        settings,
+        FindPatientRequest(full_name="priya natarajan", date_of_birth=date(1992, 3, 8)),
+    )
+    assert match.patient_id == patient.patient_id
+    assert [a.appointment_id for a in match.upcoming] == [booked.appointment_id]
+
+
+def test_register_existing_name_and_birth_date_returns_existing_patient(
+    engine: Engine, settings: Settings, clinic: Clinic
+) -> None:
+    request = RegisterPatientRequest(
+        full_name="JANE DOE", date_of_birth=DOB, phone="+1 917 555 0150", idempotency_key="r"
+    )
+
+    patient = run(engine, lambda s: tools.register_patient(s, settings, None, request))
+
+    assert patient.patient_id == clinic.patient_id
+    assert patient.phone == "+1-212-555-0142"
+    with session_scope(engine) as session:
+        assert session.scalar(select(func.count()).select_from(Patient)) == 2
+
+
+def test_register_among_namesakes_uses_phone_and_never_guesses(
+    engine: Engine, settings: Settings, clinic: Clinic
+) -> None:
+    namesake = add_namesake(engine, "+1-917-555-0199")
+
+    def register(phone: str) -> int:
+        request = RegisterPatientRequest(
+            full_name="Jane Doe", date_of_birth=DOB, phone=phone, idempotency_key=phone
+        )
+        return run(engine, lambda s: tools.register_patient(s, settings, None, request)).patient_id
+
+    assert register("917-555-0199") == namesake
+    assert register("646-555-0101") not in {clinic.patient_id, namesake}
+
+
+@pytest.mark.parametrize("phone", ["555-0142", "+44 20 7946 0958", "call me", "+1-212-555-01422"])
+def test_phone_must_be_a_us_number(phone: str) -> None:
+    with pytest.raises(ValidationError):
+        RegisterPatientRequest(
+            full_name="Jane Doe", date_of_birth=DOB, phone=phone, idempotency_key="key"
+        )
