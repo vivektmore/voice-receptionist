@@ -1,0 +1,102 @@
+from pathlib import Path
+
+import pytest
+
+from receptionist.config import Settings, load_settings
+
+
+def test_load_settings_names_missing_variable(full_env: pytest.MonkeyPatch) -> None:
+    full_env.delenv("DATABASE_URL")
+
+    with pytest.raises(SystemExit) as exc_info:
+        load_settings()
+
+    assert str(exc_info.value) == "Missing required environment variable: DATABASE_URL"
+
+
+def test_load_settings_names_every_missing_variable(full_env: pytest.MonkeyPatch) -> None:
+    full_env.delenv("DATABASE_URL")
+    full_env.delenv("ACCESS_KEY")
+
+    with pytest.raises(SystemExit) as exc_info:
+        load_settings()
+
+    message = str(exc_info.value)
+    assert message.startswith("Missing required environment variables:")
+    assert "DATABASE_URL" in message
+    assert "ACCESS_KEY" in message
+
+
+def test_load_settings_names_invalid_variable(full_env: pytest.MonkeyPatch) -> None:
+    full_env.setenv("MAX_CALL_SECONDS", "five minutes")
+
+    with pytest.raises(SystemExit) as exc_info:
+        load_settings()
+
+    assert "Invalid environment variable: MAX_CALL_SECONDS" in str(exc_info.value)
+
+
+def test_max_call_seconds_cannot_exceed_five_minutes(full_env: pytest.MonkeyPatch) -> None:
+    full_env.setenv("MAX_CALL_SECONDS", "301")
+
+    with pytest.raises(SystemExit) as exc_info:
+        load_settings()
+
+    assert "MAX_CALL_SECONDS" in str(exc_info.value)
+
+
+def test_load_settings_reads_environment(full_env: pytest.MonkeyPatch) -> None:
+    settings = load_settings()
+
+    assert settings.public_base_url == "https://receptionist.example.com"
+    assert settings.access_key.get_secret_value() == "test-access-key-secret"
+    assert settings.max_call_seconds == 300
+    assert settings.handoff_ring_seconds == 20
+    assert settings.acs_phone_number is None
+    assert settings.recording_container_url is None
+    assert settings.allowed_caller_numbers == []
+
+
+def test_allowed_caller_numbers_parsed_from_comma_separated_env(
+    full_env: pytest.MonkeyPatch,
+) -> None:
+    full_env.setenv("ALLOWED_CALLER_NUMBERS", "+1-212-555-0142, +1-212-555-0143,")
+
+    settings = load_settings()
+
+    assert settings.allowed_caller_numbers == ["+1-212-555-0142", "+1-212-555-0143"]
+
+
+def test_empty_allowed_caller_numbers_means_no_allow_list(full_env: pytest.MonkeyPatch) -> None:
+    full_env.setenv("ALLOWED_CALLER_NUMBERS", "")
+
+    assert load_settings().allowed_caller_numbers == []
+
+
+def test_secrets_not_in_repr(settings: Settings) -> None:
+    assert "secret" not in repr(settings)
+    assert "secret" not in str(settings)
+
+
+def test_empty_values_in_dotenv_fall_back_to_defaults(
+    clean_env: pytest.MonkeyPatch, required_env: dict[str, str]
+) -> None:
+    lines = [f"{name}={value}" for name, value in required_env.items()]
+    lines += ["ACS_PHONE_NUMBER=", "RECORDING_CONTAINER_URL=", "MAX_CALL_SECONDS="]
+    Path(".env").write_text("\n".join(lines) + "\n")
+
+    settings = load_settings()
+
+    assert settings.database_url == required_env["DATABASE_URL"]
+    assert settings.acs_phone_number is None
+    assert settings.recording_container_url is None
+    assert settings.max_call_seconds == 300
+
+
+def test_empty_required_variable_counts_as_missing(full_env: pytest.MonkeyPatch) -> None:
+    full_env.setenv("PUBLIC_BASE_URL", "")
+
+    with pytest.raises(SystemExit) as exc_info:
+        load_settings()
+
+    assert str(exc_info.value) == "Missing required environment variable: PUBLIC_BASE_URL"
