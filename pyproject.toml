@@ -8,10 +8,13 @@ requires-python = ">=3.12,<3.13"
 dependencies = [
     "alembic>=1.14",
     "azure-ai-voicelive[aiohttp]>=1.3.1",
+    "azure-communication-callautomation>=1.6.1",
+    "azure-communication-identity>=1.5.0",
     "fastapi>=0.115",
     "mcp>=2.3,<3",
     "psycopg[binary]>=3.2",
     "pydantic-settings>=2.7",
+    "pyjwt[crypto]>=2.15.1",
     "pyyaml>=6.0.4",
     "sqlalchemy>=2.1",
     "tenacity>=9",
@@ -68,7 +71,11 @@ warn_required_dynamic_aliases = true
 testpaths = ["tests"]
 pythonpath = ["tests"]  # shared test doubles: `from fakes.… import …`
 addopts = ["--strict-markers", "--strict-config"]
-filterwarnings = ["error"]
+filterwarnings = [
+    "error",
+    # The ACS SDKs date their request signatures with datetime.utcnow(); harmless here.
+    "ignore:datetime.datetime.utcnow\\(\\) is deprecated:DeprecationWarning:azure\\.communication\\.",
+]
 markers = ["integration: needs Docker; runs against a Testcontainers Postgres"]
 
 [tool.coverage.run]

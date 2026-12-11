@@ -1,4 +1,5 @@
-"""FastAPI application entrypoint: the health check and the MCP endpoint at `/mcp`."""
+"""FastAPI application entrypoint: the health check, the MCP endpoint at `/mcp`, the call
+page and the calling routes (Event Grid, Call Automation callbacks, the media socket)."""
 
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
@@ -7,7 +8,7 @@ from fastapi import FastAPI
 from sqlalchemy import Engine
 from starlette.routing import Route
 
-from receptionist import mcp_server
+from receptionist import call_page, calling, mcp_server
 from receptionist.config import Settings, load_settings
 from receptionist.db import make_engine
 from receptionist.log_setup import configure_logging
@@ -24,17 +25,22 @@ def create_app(settings: Settings, engine: Engine | None = None) -> FastAPI:
     )
 
     @asynccontextmanager
-    async def lifespan(_: FastAPI) -> AsyncIterator[None]:
+    async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         try:
             async with mcp_sessions.run():
                 yield
         finally:
+            await app.state.calling.aclose()
             if engine is None:
                 database.dispose()
 
     app = FastAPI(title="Swanvik Dental Studio receptionist", lifespan=lifespan)
     app.state.settings = settings
+    # Calls: the hooks and ACS clients on it can be replaced before the app serves.
+    app.state.calling = calling.Calling.create(settings, database)
     app.router.routes.append(Route("/mcp", mcp_app, include_in_schema=False))
+    app.include_router(call_page.router)
+    app.include_router(calling.router)
 
     @app.get("/health")
     def health() -> dict[str, str]:

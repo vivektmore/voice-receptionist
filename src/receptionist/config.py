@@ -6,6 +6,8 @@ from typing import Annotated
 from pydantic import Field, SecretStr, ValidationError, ValidationInfo, field_validator
 from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
+from receptionist.phone_numbers import to_e164
+
 MAX_CALL_SECONDS_CAP = 300
 # The time-limit handoff starts the front desk's ring time plus this many seconds before the
 # end of the call: room to say the transfer line first and, if nobody answers, a closing line.
@@ -27,6 +29,11 @@ class Settings(BaseSettings):
     access_key: SecretStr
 
     acs_connection_string: SecretStr
+    # The resource's id, which Call Automation names as the audience of the tokens it signs
+    # its callbacks and media connections with. Without it no call is answered.
+    acs_resource_id: str | None = None
+    # Phone calls are answered only to this number, and only from the allowed numbers: an
+    # empty list lets no phone call through. Both are stored in E.164.
     acs_phone_number: str | None = None
     allowed_caller_numbers: Annotated[list[str], NoDecode] = []
 
@@ -56,6 +63,16 @@ class Settings(BaseSettings):
             return [number.strip() for number in value.split(",") if number.strip()]
         return value
 
+    @field_validator("acs_phone_number")
+    @classmethod
+    def _clinic_number_in_e164(cls, value: str | None) -> str | None:
+        return None if value is None else _e164(value)
+
+    @field_validator("allowed_caller_numbers")
+    @classmethod
+    def _allowed_numbers_in_e164(cls, value: list[str]) -> list[str]:
+        return [_e164(number) for number in value]
+
     @field_validator("max_call_seconds")
     @classmethod
     def _leaves_room_for_the_time_limit_handoff(cls, value: int, info: ValidationInfo) -> int:
@@ -67,6 +84,13 @@ class Settings(BaseSettings):
                 "the end of the call"
             )
         return value
+
+
+def _e164(raw: str) -> str:
+    number = to_e164(raw)
+    if number is None:
+        raise ValueError("expected a phone number in E.164 form, such as +12125550100")
+    return number
 
 
 def load_settings() -> Settings:

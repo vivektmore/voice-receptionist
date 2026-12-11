@@ -3,6 +3,10 @@
 The signature is an HMAC-SHA256, keyed with the access key, over the token's purpose, what
 it is about (`subject`), the call and the expiry. The purpose comes first, so a token of one
 kind is never accepted as another. Nothing is stored.
+
+The webhook secret is the one value that does not expire: Event Grid sends it back in the
+query string of every event it delivers. It is derived from the access key, never the key
+itself, because the address it sits in is stored at Azure.
 """
 
 import hashlib
@@ -12,7 +16,10 @@ from typing import Literal
 
 from pydantic import SecretStr
 
-Purpose = Literal["confirm", "identity"]
+# confirm, identity: clinic tool tokens. media, callback: the addresses Call Automation is
+# given for one call. page: the call page's session cookie.
+Purpose = Literal["confirm", "identity", "media", "callback", "page"]
+_WEBHOOK = "webhook"
 
 
 def issue(
@@ -50,3 +57,17 @@ def is_valid(
 def _sign(key: SecretStr, purpose: Purpose, subject: str, call_id: int | None, expires: int) -> str:
     message = f"{purpose}|{subject}|{call_id}|{expires}".encode()
     return hmac.new(key.get_secret_value().encode(), message, hashlib.sha256).hexdigest()
+
+
+def webhook_secret(key: SecretStr) -> str:
+    """The secret Event Grid must send back with each event (derived, so it never is the
+    key)."""
+    message = f"{_WEBHOOK}|event-grid".encode()
+    return hmac.new(key.get_secret_value().encode(), message, hashlib.sha256).hexdigest()
+
+
+def is_webhook_secret(key: SecretStr, candidate: str) -> bool:
+    """Whether `candidate` is the webhook secret; never with a blank key."""
+    if not key.get_secret_value().strip():
+        return False
+    return hmac.compare_digest(candidate.encode(), webhook_secret(key).encode())

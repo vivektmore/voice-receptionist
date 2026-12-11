@@ -348,8 +348,12 @@ class CallOrchestrator:
         channel: CallChannel,
         tools: ToolInvoker,
         clock: Clock | None = None,
+        on_barge_in: Callable[[], Awaitable[None]] | None = None,
     ) -> None:
+        """`on_barge_in` is called when the caller starts speaking over the agent, to drop
+        agent audio the call line itself still holds."""
         self._session = session
+        self._on_barge_in = on_barge_in
         self._settings = settings
         self._call_id = call_id
         self._channel: CallChannel = channel
@@ -603,10 +607,13 @@ class CallOrchestrator:
                     self._agent_spoke = True
             case SpeechStarted():
                 self._muted = True
+                interrupted = self._agent_spoke
                 self._agent_spoke = False
                 dropped = self._output.clear()
                 if dropped:
                     logger.debug("Call %s: barge-in dropped %d chunks", self._call_id, dropped)
+                if interrupted and self._on_barge_in is not None:
+                    await self._stop_line_audio(self._on_barge_in)
             case ResponseStarted():
                 self._muted = False
             case UserTranscript(text=text, final=True):
@@ -628,6 +635,14 @@ class CallOrchestrator:
                 self._service_failed()
             case FunctionCall():
                 await self._answer(event)
+
+    async def _stop_line_audio(self, stop: Callable[[], Awaitable[None]]) -> None:
+        try:
+            await stop()
+        except Exception as exc:
+            logger.warning(
+                "Call %s: stopping the agent's audio failed: %s", self._call_id, type(exc).__name__
+            )
 
     def _turn(self, speaker: Literal["caller", "agent"], text: str) -> None:
         at = round(self._elapsed(), 3)

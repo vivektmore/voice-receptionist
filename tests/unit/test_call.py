@@ -939,6 +939,44 @@ async def test_barge_in_drops_pending_audio(settings: Settings) -> None:
     assert played == [b"a", b"d"]
 
 
+async def test_a_barge_in_over_the_agent_is_reported_to_the_call_line(
+    settings: Settings, caplog: pytest.LogCaptureFixture
+) -> None:
+    session = Script(
+        [
+            SpeechStarted(),
+            ResponseStarted(),
+            AudioOut(b"a"),
+            SpeechStarted(),
+            SpeechStarted(),
+            ResponseStarted(),
+            AudioOut(b"b"),
+        ]
+    )
+    stops: list[int] = []
+
+    async def stop_audio() -> None:
+        stops.append(len(stops))
+        raise ConnectionError("the line is gone")  # reported, and the call goes on
+
+    orchestrator = CallOrchestrator(
+        session,
+        settings,
+        call_id=CALL_ID,
+        channel="phone",
+        tools=ScriptedTools(),
+        clock=FakeClock(),
+        on_barge_in=stop_audio,
+    )
+    with caplog.at_level(logging.WARNING):
+        record = await run_call(orchestrator, FrontDesk(session))
+
+    # Only a caller who speaks over the agent stops the audio the call line still holds.
+    assert stops == [0]
+    assert record.outcome == "completed"
+    assert "stopping the agent's audio failed: ConnectionError" in caplog.text
+
+
 async def test_late_audio_of_the_interrupted_response_is_dropped(settings: Settings) -> None:
     first_played = anyio.Event()
     session = Script(

@@ -99,13 +99,45 @@ def test_allowed_caller_numbers_parsed_from_comma_separated_env(
 
     settings = load_settings()
 
-    assert settings.allowed_caller_numbers == ["+1-212-555-0142", "+1-212-555-0143"]
+    # Stored in E.164, the form incoming calls are compared in.
+    assert settings.allowed_caller_numbers == ["+12125550142", "+12125550143"]
 
 
-def test_empty_allowed_caller_numbers_means_no_allow_list(full_env: pytest.MonkeyPatch) -> None:
+def test_empty_allowed_caller_numbers_means_an_empty_allow_list(
+    full_env: pytest.MonkeyPatch,
+) -> None:
     full_env.setenv("ALLOWED_CALLER_NUMBERS", "")
 
     assert load_settings().allowed_caller_numbers == []
+
+
+def test_the_clinic_number_is_stored_in_e164(full_env: pytest.MonkeyPatch) -> None:
+    full_env.setenv("ACS_PHONE_NUMBER", "+1 (212) 555-0100")
+
+    assert load_settings().acs_phone_number == "+12125550100"
+
+
+@pytest.mark.parametrize(
+    ("name", "value"),
+    [("ACS_PHONE_NUMBER", "555-0100"), ("ALLOWED_CALLER_NUMBERS", "+12125550142, 555-0143")],
+)
+def test_a_number_that_is_not_e164_is_rejected(
+    full_env: pytest.MonkeyPatch, name: str, value: str
+) -> None:
+    full_env.setenv(name, value)
+
+    with pytest.raises(SystemExit) as exc_info:
+        load_settings()
+
+    assert f"Invalid environment variable: {name}" in str(exc_info.value)
+
+
+def test_the_callback_audience_is_read_and_optional(full_env: pytest.MonkeyPatch) -> None:
+    assert load_settings().acs_resource_id is None
+
+    full_env.setenv("ACS_RESOURCE_ID", "/subscriptions/example/resourceGroups/example")
+
+    assert load_settings().acs_resource_id == "/subscriptions/example/resourceGroups/example"
 
 
 def test_secrets_not_in_repr(settings: Settings) -> None:
