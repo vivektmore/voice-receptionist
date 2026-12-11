@@ -54,13 +54,39 @@ differs by resource region.
 
 ## Consequences
 - Cost per call is measured from the token usage in each `response.done` and published, not
-  estimated here: prices are on the Azure pricing page, not in this record.
+  estimated here; the prices it is multiplied by are settings (see Pricing below).
 - Cached input tokens are not counted separately: `Usage` reports audio and text tokens only,
   so a cost estimate that prices cached tokens at a lower rate may drift from the bill.
 - With Global processing scope, speech and model inference may run outside the resource's
   region. All data in this project is synthetic.
 - Revisit when the evaluation shows quality problems, when measured cost or latency is too
   high, or when the model list or regions change.
+
+## Pricing
+Each call's cost is its token usage times three settings, in US dollars per million tokens:
+`VOICE_LIVE_AUDIO_INPUT_USD_PER_1M`, `VOICE_LIVE_AUDIO_OUTPUT_USD_PER_1M` and
+`VOICE_LIVE_TEXT_USD_PER_1M`. The sum is computed in exact decimal arithmetic and rounded half
+up to $0.0001 (the precision of `calls.cost_usd`).
+
+**The defaults are 0, so cost reads $0 until the owner sets the three variables.** On
+2026-12-11 the Azure pricing page for Speech (Voice Live section) showed the Voice Live rows
+with no amounts in the copy that could be read ("$-" in every cell, the units given as "per m
+token billing"), so no current rate was confirmed and none is used as a default.
+
+For reference only, the Voice Live announcement on Microsoft Tech Community (dated 2025-06-30,
+read 2026-12-11) listed these USD prices per million tokens for the tier then called Basic,
+which held the mini realtime model. The tier names differ from today's (Pro, Standard,
+Lite), so check the pricing page before using them:
+
+| Tokens | Input | Cached input | Output |
+| --- | --- | --- | --- |
+| Native audio (GPT-4o Mini-Realtime) | 11 | 0.33 | 22 |
+| Text | 0.66 | 0.33 | 2.64 |
+
+`gpt-realtime-mini` is a speech-to-speech model, so its audio tokens take the native audio
+rates. `Usage` reports input and output text tokens as one count, so a single text rate
+applies to both; setting it to the output rate gives an upper bound. Cached tokens are not
+counted (see Consequences).
 
 ## Sources (read 2026-12-11)
 - Voice Live overview, pricing categories and models:
@@ -75,4 +101,7 @@ differs by resource region.
   https://learn.microsoft.com/en-us/azure/ai-services/speech-service/how-to-voice-live-proactive-messages
 - Region support, Voice Live tab:
   https://learn.microsoft.com/en-us/azure/ai-services/speech-service/regions?tabs=voice-live
-- Prices: https://azure.microsoft.com/en-us/pricing/details/speech/
+- Prices (Voice Live rows showed no amounts when read):
+  https://azure.microsoft.com/en-us/pricing/details/speech/
+- Voice Live pricing announcement, 2025-06-30:
+  https://techcommunity.microsoft.com/blog/azure-ai-services-blog/-/4428687
