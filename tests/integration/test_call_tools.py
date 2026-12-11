@@ -11,7 +11,7 @@ from sqlalchemy import Engine, select
 from fakes.fake_clock import FakeClock
 from fakes.fake_voice_session import FakeVoiceSession
 from receptionist import patients
-from receptionist.call import CallOrchestrator, HandoffSummary, clinic_tools
+from receptionist.call import CallOrchestrator, HandoffOutcome, HandoffSummary, clinic_tools
 from receptionist.config import Settings
 from receptionist.db import AuditLog, Call, Patient, Provider, session_scope
 from receptionist.mcp_server import invoke_tool
@@ -128,8 +128,9 @@ async def test_orchestrator_runs_clinic_tools_with_its_call_id(
     async def speaker(pcm16: bytes) -> None:
         pass
 
-    async def front_desk(summary: HandoffSummary) -> None:
+    async def front_desk(summary: HandoffSummary) -> HandoffOutcome:
         handoffs.append(summary)
+        return "answered"
 
     with anyio.fail_after(10):
         record = await orchestrator.run(caller(), speaker, front_desk)

@@ -1,7 +1,7 @@
 """The call orchestrator, driven by a scripted voice session, scripted tools and a fake clock."""
 
 import logging
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Awaitable, Callable
 from decimal import Decimal
 from typing import Any
 
@@ -9,16 +9,22 @@ import anyio
 import pytest
 
 from fakes.fake_clock import START, FakeClock
-from fakes.fake_voice_session import FakeVoiceSession
+from fakes.fake_voice_session import MODEL_RESPONSE, FakeVoiceSession
 from receptionist.call import (
+    CLOSING_LINE,
+    EMERGENCY_LINE,
+    MESSAGE_LINE,
+    TAKE_A_MESSAGE,
     TRANSFER_LINE,
     CallOrchestrator,
     CallRecord,
+    HandoffOutcome,
     HandoffSummary,
     OutputQueue,
     SystemClock,
     TokenUsage,
     call_cost,
+    note_unpriced_calls,
     percentile,
 )
 from receptionist.config import Settings
@@ -27,6 +33,7 @@ from receptionist.voice_session import (
     AgentTranscript,
     AudioOut,
     FunctionCall,
+    ResponseStarted,
     SessionError,
     SpeechStarted,
     TurnLatency,
@@ -39,6 +46,7 @@ pytestmark = pytest.mark.anyio
 
 CALL_ID = 42
 WAIT = 5  # seconds of real time any test may take before it counts as hung
+ONE_SECOND = 48_000  # bytes of PCM16, 24 kHz, mono
 
 AVAILABILITY = {"type_code": "checkup", "day": "2027-01-12"}
 BOOKING = {
@@ -50,6 +58,12 @@ BOOKING = {
 }
 NOT_VERIFIED = ToolReply({"error": "The caller is not verified."}, error_kind="IdentityNotVerified")
 TAKEN = ToolReply({"error": "That time is not available."}, error_kind="SlotUnavailable")
+ASKED_FOR_PERSON = {
+    "reason": "asked_for_person",
+    "summary": "Wants a person.",
+    "urgency": "routine",
+}
+EMERGENCY = {"reason": "emergency", "summary": "Swollen jaw since today.", "urgency": "urgent"}
 
 
 # --- Test doubles -------------------------------------------------------------------------
@@ -67,29 +81,32 @@ class ScriptedTools:
         return self.replies[name].pop(0)
 
 
-class HangingSession(FakeVoiceSession):
-    """Plays its script, then stays open with nothing more to say until cancelled."""
-
-    async def events(self) -> AsyncIterator[VoiceEvent]:
-        async for event in super().events():
-            yield event
-        await anyio.sleep_forever()
-
-
-class GatedSession(FakeVoiceSession):
-    """Holds event `i` back until `wait_before[i]` is set; sets `signal_before[i]` just before
-    yielding it (which is after the event before it was handled)."""
+class Script(FakeVoiceSession):
+    """A fake session with controls. `hang`: after its script it stays open with nothing
+    more to say, until cancelled. `wait_before[i]` holds event `i` back until set;
+    `signal_before[i]` is set just before event `i` is yielded (after event `i - 1` was
+    handled). `spoken(text)` is set once `text` has been said."""
 
     def __init__(
         self,
         script: list[VoiceEvent],
         *,
-        wait_before: dict[int, anyio.Event],
-        signal_before: dict[int, anyio.Event],
+        hang: bool = False,
+        wait_before: dict[int, anyio.Event] | None = None,
+        signal_before: dict[int, anyio.Event] | None = None,
     ) -> None:
         super().__init__(script)
-        self.wait_before = wait_before
-        self.signal_before = signal_before
+        self.hang = hang
+        self.wait_before = wait_before or {}
+        self.signal_before = signal_before or {}
+        self._spoken: dict[str, anyio.Event] = {}
+
+    def spoken(self, text: str) -> anyio.Event:
+        return self._spoken.setdefault(text, anyio.Event())
+
+    async def say(self, text: str) -> None:
+        await super().say(text)
+        self.spoken(text).set()
 
     async def events(self) -> AsyncIterator[VoiceEvent]:
         for index, event in enumerate(self.script):
@@ -97,30 +114,51 @@ class GatedSession(FakeVoiceSession):
                 await self.wait_before[index].wait()
             if index in self.signal_before:
                 self.signal_before[index].set()
+            if self.closed:
+                return
+            self.deliver(index)
             yield event
+        if self.hang:
+            await anyio.sleep_forever()
 
 
 class FrontDesk:
-    """Records each handoff, with what the agent had said by then."""
+    """Records each handoff, with what the agent had said by then, rings with `ring` (if
+    given) and gives `answer`."""
 
-    def __init__(self, session: FakeVoiceSession) -> None:
+    def __init__(
+        self,
+        session: FakeVoiceSession,
+        answer: HandoffOutcome = "answered",
+        ring: Callable[[], Awaitable[None]] | None = None,
+    ) -> None:
         self.session = session
+        self.answer: HandoffOutcome = answer
+        self.ring = ring
         self.summaries: list[HandoffSummary] = []
         self.said_before_handoff: list[str] = []
+        self.session_open_while_ringing: list[bool] = []
 
-    async def __call__(self, summary: HandoffSummary) -> None:
+    async def __call__(self, summary: HandoffSummary) -> HandoffOutcome:
         self.summaries.append(summary)
         self.said_before_handoff = list(self.session.said)
+        if self.ring is not None:
+            await self.ring()
+        self.session_open_while_ringing.append(not self.session.closed)
+        return self.answer
 
 
 class Speaker:
     """The caller's earpiece: records the agent audio forwarded to it."""
 
-    def __init__(self) -> None:
+    def __init__(self, on_play: anyio.Event | None = None) -> None:
         self.played: list[bytes] = []
+        self.on_play = on_play
 
     async def __call__(self, pcm16: bytes) -> None:
         self.played.append(pcm16)
+        if self.on_play is not None:
+            self.on_play.set()
 
 
 async def caller_stays_on(chunks: tuple[bytes, ...] = ()) -> AsyncIterator[bytes]:
@@ -132,6 +170,12 @@ async def caller_stays_on(chunks: tuple[bytes, ...] = ()) -> AsyncIterator[bytes
 async def caller_says(*chunks: bytes) -> AsyncIterator[bytes]:
     for chunk in chunks:
         yield chunk
+
+
+async def caller_leaves_after(signal: anyio.Event) -> AsyncIterator[bytes]:
+    await signal.wait()
+    return
+    yield b""  # makes this an async generator
 
 
 def make(
@@ -155,13 +199,40 @@ async def run_call(
     desk: FrontDesk,
     *,
     audio_in: AsyncIterator[bytes] | None = None,
-    speaker: Speaker | None = None,
+    speaker: Callable[[bytes], Awaitable[None]] | None = None,
 ) -> CallRecord:
     with anyio.fail_after(WAIT):
         return await orchestrator.run(
             audio_in if audio_in is not None else caller_stays_on(),
             speaker or Speaker(),
             desk,
+        )
+
+
+class Timed:
+    """Runs a call in the background so a test can move the fake clock."""
+
+    def __init__(
+        self,
+        orchestrator: CallOrchestrator,
+        desk: FrontDesk,
+        *,
+        audio_in: AsyncIterator[bytes] | None = None,
+        speaker: Callable[[bytes], Awaitable[None]] | None = None,
+    ) -> None:
+        self.orchestrator = orchestrator
+        self.desk = desk
+        self.audio_in = audio_in
+        self.speaker = speaker
+        self.records: list[CallRecord] = []
+
+    async def __call__(self) -> None:
+        self.records.append(
+            await self.orchestrator.run(
+                self.audio_in if self.audio_in is not None else caller_stays_on(),
+                self.speaker or Speaker(),
+                self.desk,
+            )
         )
 
 
@@ -182,6 +253,7 @@ async def test_tool_call_routed_and_result_returned(settings: Settings) -> None:
 
     assert tools.calls == [(CALL_ID, "check_availability", AVAILABILITY)]
     assert session.function_results == [("c1", slots)]
+    assert session.responded == [True]  # the agent goes on with the result
     assert record.outcome == "completed"
     assert record.call_id == CALL_ID
     assert record.channel == "browser"
@@ -205,6 +277,8 @@ async def test_every_call_of_a_response_gets_a_result(settings: Settings) -> Non
     await run_call(make(session, settings, tools), FrontDesk(session))
 
     assert [call_id for call_id, _ in session.function_results] == ["c1", "c2", "c3"]
+    assert session.responses == [MODEL_RESPONSE]
+    assert session.conflicts == []
 
 
 async def test_a_tool_that_raises_still_gets_a_result(settings: Settings) -> None:
@@ -227,22 +301,27 @@ async def test_a_tool_that_raises_still_gets_a_result(settings: Settings) -> Non
 
 async def test_two_failures_same_tool_forces_handoff(settings: Settings) -> None:
     tools = ScriptedTools({"book_appointment": [NOT_VERIFIED, NOT_VERIFIED]})
-    session = HangingSession(
+    session = Script(
         [
             call("c1", "book_appointment", BOOKING),
             call("c2", "book_appointment", BOOKING),
             AgentTranscript(TRANSFER_LINE),
-        ]
+        ],
+        hang=True,
     )
     desk = FrontDesk(session)
 
     record = await run_call(make(session, settings, tools), desk)
 
-    # Both calls were answered before the handoff, so the session is never left waiting.
+    # Both calls were answered before the handoff, so the session is never left waiting, and
+    # the failing one asked for no response: the transfer line is the only one.
     assert session.function_results == [
         ("c1", NOT_VERIFIED.payload),
         ("c2", NOT_VERIFIED.payload),
     ]
+    assert session.responded == [True, False]
+    assert session.responses == [TRANSFER_LINE]
+    assert session.conflicts == []
     assert desk.said_before_handoff == [TRANSFER_LINE]
     [summary] = desk.summaries
     assert summary.reason == "repeated_failure"
@@ -255,6 +334,35 @@ async def test_two_failures_same_tool_forces_handoff(settings: Settings) -> None
     assert record.outcome == "handed_off"
     assert record.handoff == summary
     assert session.closed
+
+
+async def test_after_a_handoff_no_result_starts_a_response_over_the_transfer_line(
+    settings: Settings,
+) -> None:
+    # c2 fails for the second time and c3 came in the same response. c3 is answered while
+    # the transfer line plays; asking for a response then would be rejected by the service.
+    tools = ScriptedTools({"book_appointment": [NOT_VERIFIED, NOT_VERIFIED]})
+    session = Script(
+        [
+            call("c1", "book_appointment", BOOKING),
+            AgentTranscript("Sorry, let me try that again."),
+            call("c2", "book_appointment", BOOKING),
+            call("c3", "check_availability", AVAILABILITY),
+            AgentTranscript(TRANSFER_LINE),
+        ],
+        hang=True,
+    )
+    session.wait_before[3] = session.spoken(TRANSFER_LINE)
+    desk = FrontDesk(session)
+
+    record = await run_call(make(session, settings, tools), desk)
+
+    assert session.conflicts == []  # the service would have rejected a response
+    assert session.cancels == 0
+    assert session.responses == [MODEL_RESPONSE, TRANSFER_LINE]
+    assert session.responded == [True, False, False]
+    assert [name for _, name, _ in tools.calls] == ["book_appointment", "book_appointment"]
+    assert record.outcome == "handed_off"
 
 
 async def test_slot_taken_twice_is_relayed_not_handed_off(settings: Settings) -> None:
@@ -288,6 +396,24 @@ async def test_session_error_says_transfer_line_and_hands_off(
     assert "service_error" in caplog.text
 
 
+async def test_the_transfer_line_cuts_off_the_agent_mid_sentence(settings: Settings) -> None:
+    session = Script([ResponseStarted(), AudioOut(b"\x01\x00"), SessionError("lost")], hang=True)
+    desk = FrontDesk(session)
+    clock = FakeClock()
+    call_ = Timed(make(session, settings, clock=clock), desk)
+
+    with anyio.fail_after(WAIT):
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(call_)
+            await clock.advance(0)
+            assert session.said == [TRANSFER_LINE]
+            await clock.advance(10)  # the line is never heard back: hand off anyway
+
+    assert session.cancels == 1
+    assert session.conflicts == []
+    assert call_.records[0].outcome == "handed_off"
+
+
 async def test_handoff_goes_ahead_when_the_transfer_line_cannot_be_said(
     settings: Settings,
 ) -> None:
@@ -305,89 +431,304 @@ async def test_handoff_goes_ahead_when_the_transfer_line_cannot_be_said(
 
 
 async def test_lost_caller_audio_upload_hands_off_as_service_error(settings: Settings) -> None:
-    class Deaf(HangingSession):
+    class Deaf(Script):
         async def send_audio(self, pcm16: bytes) -> None:
             raise RuntimeError("The Voice Live session is not open.")
 
-    session = Deaf([])
+    session = Deaf([], hang=True)
     desk = FrontDesk(session)
     clock = FakeClock()
-    orchestrator = make(session, settings, clock=clock)
-    records: list[CallRecord] = []
-
-    async def go() -> None:
-        records.append(
-            await orchestrator.run(caller_stays_on((b"\x01\x00", b"\x02\x00")), Speaker(), desk)
-        )
+    call_ = Timed(
+        make(session, settings, clock=clock),
+        desk,
+        audio_in=caller_stays_on((b"\x01\x00", b"\x02\x00")),
+    )
 
     with anyio.fail_after(WAIT):
         async with anyio.create_task_group() as tg:
-            tg.start_soon(go)
+            tg.start_soon(call_)
             await clock.advance(0)
             assert session.said == [TRANSFER_LINE]
             await clock.advance(10)  # the line's audio never comes back; stop waiting for it
 
     assert [summary.reason for summary in desk.summaries] == ["service_error"]
-    assert records[0].outcome == "handed_off"
+    assert call_.records[0].outcome == "handed_off"
 
 
-async def test_call_ends_at_time_limit(settings: Settings) -> None:
+async def test_call_hands_off_before_the_time_limit(settings: Settings) -> None:
     clock = FakeClock()
-    session = HangingSession([])
+    session = Script([], hang=True)
     desk = FrontDesk(session)
-    orchestrator = make(session, settings, clock=clock)
-    records: list[CallRecord] = []
-
-    async def go() -> None:
-        records.append(await orchestrator.run(caller_stays_on(), Speaker(), desk))
+    call_ = Timed(make(session, settings, clock=clock), desk)
 
     with anyio.fail_after(WAIT):
         async with anyio.create_task_group() as tg:
-            tg.start_soon(go)
-            await clock.advance(279)
+            tg.start_soon(call_)
+            await clock.advance(264)
             assert session.said == []
-            await clock.advance(1)  # 20 s before the 300 s cap
+            await clock.advance(1)  # the ring time plus 15 s before the 300 s cap
             assert session.said == [TRANSFER_LINE]
             assert desk.summaries == []  # the line is still playing
             await clock.advance(10)
 
-    [record] = records
+    [record] = call_.records
     [summary] = desk.summaries
     assert summary.reason == "time_limit"
     assert record.outcome == "handed_off"
     assert record.started_at == START
-    assert record.duration_seconds == 290
-    assert (record.ended_at - record.started_at).total_seconds() == 290
+    assert record.duration_seconds == 275
+    assert (record.ended_at - record.started_at).total_seconds() == 275
     assert session.closed
 
 
 async def test_call_hard_stops_at_max_call_seconds(settings: Settings) -> None:
     clock = FakeClock()
-    session = HangingSession([AudioOut(b"\x01\x00")])
+    session = Script([AudioOut(b"\x01\x00")], hang=True)
     desk = FrontDesk(session)
-    orchestrator = make(session, settings, clock=clock)
-    records: list[CallRecord] = []
 
     async def stuck(pcm16: bytes) -> None:
         await anyio.sleep_forever()  # the caller's connection stopped taking audio
 
-    async def go() -> None:
-        records.append(await orchestrator.run(caller_stays_on(), stuck, desk))
+    call_ = Timed(make(session, settings, clock=clock), desk, speaker=stuck)
 
     with anyio.fail_after(WAIT):
         async with anyio.create_task_group() as tg:
-            tg.start_soon(go)
-            await clock.advance(280)
+            tg.start_soon(call_)
+            await clock.advance(265)
             await clock.advance(10)  # the line times out; the queued audio cannot drain
-            assert records == []
-            await clock.advance(10)
+            assert call_.records == []
+            await clock.advance(25)
 
-    [record] = records
+    [record] = call_.records
     assert record.outcome == "time_limit"
     assert record.duration_seconds == 300
-    assert record.handoff is None
+    assert record.handoff is not None
+    assert record.handoff.reason == "time_limit"
     assert desk.summaries == []
     assert session.closed
+
+
+# --- The front desk -----------------------------------------------------------------------
+
+
+async def test_the_front_desk_rings_while_the_call_is_still_up(settings: Settings) -> None:
+    clock = FakeClock()
+    ringing = anyio.Event()
+    session = Script([SessionError("lost"), AgentTranscript(TRANSFER_LINE)], hang=True)
+
+    async def ring() -> None:
+        ringing.set()
+        await clock.sleep(20)
+
+    async def caller() -> AsyncIterator[bytes]:
+        await ringing.wait()
+        yield b"\x05\x00"  # "hello?" while it rings: still reaches the agent
+        await anyio.sleep_forever()
+
+    desk = FrontDesk(session, ring=ring)
+    call_ = Timed(make(session, settings, clock=clock), desk, audio_in=caller())
+
+    with anyio.fail_after(WAIT):
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(call_)
+            await clock.advance(0)
+            assert ringing.is_set()
+            assert session.audio_sent == [b"\x05\x00"]
+            await clock.advance(20)
+
+    [record] = call_.records
+    assert desk.session_open_while_ringing == [True]
+    assert record.outcome == "handed_off"
+    assert record.duration_seconds == 20
+    assert session.closed
+
+
+async def test_a_missed_handoff_takes_a_message(settings: Settings) -> None:
+    hung_up = anyio.Event()
+    tools = ScriptedTools()
+    session = Script(
+        [
+            AudioOut(b"\x01\x00"),  # "Let me connect you."
+            call("c1", "transfer_to_front_desk", ASKED_FOR_PERSON),
+            ResponseStarted(),
+            UserTranscript("Bo Chen, 212 555 0101, about my bill.", final=True),
+            call("c2", "find_patient", {"full_name": "Bo Chen"}),
+            AgentTranscript("Thank you, goodbye."),
+        ],
+        hang=True,
+        signal_before={5: hung_up},
+    )
+    session.wait_before[2] = session.spoken(MESSAGE_LINE)
+    desk = FrontDesk(session, answer="missed")
+
+    record = await run_call(
+        make(session, settings, tools), desk, audio_in=caller_leaves_after(hung_up)
+    )
+
+    assert session.said == [MESSAGE_LINE]
+    assert tools.calls == []
+    assert session.function_results == [
+        ("c1", {"status": "transferring"}),
+        ("c2", {"error": TAKE_A_MESSAGE}),
+    ]
+    assert session.responded == [False, True]  # the agent goes on taking the message
+    assert ("caller", "Bo Chen, 212 555 0101, about my bill.") in [
+        (turn.speaker, turn.text) for turn in record.transcript
+    ]
+    assert record.outcome == "missed_handoff"
+    assert record.handoff == desk.summaries[0]
+    assert record.handoff_reason == "asked_for_person"
+    assert session.closed
+
+
+async def test_a_missed_emergency_handoff_points_the_caller_to_911_first(
+    settings: Settings,
+) -> None:
+    session = Script(
+        [call("c1", "transfer_to_front_desk", EMERGENCY), AgentTranscript(TRANSFER_LINE)],
+        hang=True,
+    )
+    message = f"{EMERGENCY_LINE} {MESSAGE_LINE}"
+    desk = FrontDesk(session, answer="missed")
+
+    record = await run_call(
+        make(session, settings),
+        desk,
+        audio_in=caller_leaves_after(session.spoken(message)),
+    )
+
+    assert session.said == [TRANSFER_LINE, message]
+    assert "911" in EMERGENCY_LINE
+    assert "emergency room" in EMERGENCY_LINE
+    assert record.outcome == "missed_handoff"
+    assert record.handoff is not None
+    assert record.handoff.urgency == "urgent"
+
+
+async def test_a_missed_time_limit_handoff_ends_politely(settings: Settings) -> None:
+    clock = FakeClock()
+    session = Script([AgentTranscript(CLOSING_LINE)], hang=True)
+    session.wait_before[0] = session.spoken(CLOSING_LINE)
+    desk = FrontDesk(session, answer="missed", ring=lambda: clock.sleep(20))
+    call_ = Timed(make(session, settings, clock=clock), desk)
+
+    with anyio.fail_after(WAIT):
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(call_)
+            await clock.advance(265)
+            await clock.advance(10)  # the transfer line is done: the desk rings
+            await clock.advance(20)  # nobody picks up; the closing line is heard back
+
+    [record] = call_.records
+    assert session.said == [TRANSFER_LINE, CLOSING_LINE]
+    assert record.outcome == "missed_handoff"
+    assert record.handoff_reason == "time_limit"
+    assert record.duration_seconds == 295  # within the 300 s cap
+    assert session.closed
+
+
+async def test_taking_a_message_ends_with_the_closing_line_at_the_time_limit(
+    settings: Settings,
+) -> None:
+    clock = FakeClock()
+    session = Script(
+        [AudioOut(b"\x01\x00"), call("c1", "transfer_to_front_desk", ASKED_FOR_PERSON)],
+        hang=True,
+    )
+    desk = FrontDesk(session, answer="missed")
+    call_ = Timed(make(session, settings, clock=clock), desk)
+
+    with anyio.fail_after(WAIT):
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(call_)
+            await clock.advance(0)
+            assert session.said == [MESSAGE_LINE]
+            await clock.advance(265)
+            assert session.said == [MESSAGE_LINE, CLOSING_LINE]
+            await clock.advance(10)
+
+    [record] = call_.records
+    assert record.outcome == "missed_handoff"
+    assert record.duration_seconds == 275
+
+
+async def test_taking_a_message_ends_when_the_session_ends(settings: Settings) -> None:
+    session = Script(
+        [
+            AudioOut(b"\x01\x00"),
+            call("c1", "transfer_to_front_desk", ASKED_FOR_PERSON),
+            UserTranscript("Bo Chen, 212 555 0101.", final=True),
+        ]
+    )
+    session.wait_before[2] = session.spoken(MESSAGE_LINE)
+    desk = FrontDesk(session, answer="missed")
+
+    record = await run_call(make(session, settings), desk)
+
+    assert session.said == [MESSAGE_LINE]  # no closing line over a session that is gone
+    assert record.outcome == "missed_handoff"
+    assert record.transcript[-1].text == "Bo Chen, 212 555 0101."
+
+
+async def test_the_hard_stop_ends_an_unanswered_ring_and_keeps_the_summary(
+    settings: Settings,
+) -> None:
+    clock = FakeClock()
+    session = Script([SessionError("lost"), AgentTranscript(TRANSFER_LINE)], hang=True)
+    desk = FrontDesk(session, ring=anyio.sleep_forever)
+    call_ = Timed(make(session, settings, clock=clock), desk)
+
+    with anyio.fail_after(WAIT):
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(call_)
+            await clock.advance(300)
+
+    [record] = call_.records
+    assert record.outcome == "time_limit"
+    assert record.handoff_reason == "service_error"
+    assert len(desk.summaries) == 1
+    assert session.closed
+
+
+async def test_caller_hanging_up_during_the_ring_stops_it(settings: Settings) -> None:
+    ringing = anyio.Event()
+    stopped: list[bool] = []
+    session = Script([SessionError("lost"), AgentTranscript(TRANSFER_LINE)], hang=True)
+
+    async def ring() -> None:
+        ringing.set()
+        try:
+            await anyio.sleep_forever()
+        finally:
+            stopped.append(True)
+
+    desk = FrontDesk(session, ring=ring)
+
+    record = await run_call(make(session, settings), desk, audio_in=caller_leaves_after(ringing))
+
+    assert stopped == [True]
+    assert record.outcome == "missed_handoff"
+    assert record.handoff_reason == "service_error"
+    assert session.closed
+
+
+async def test_caller_hanging_up_before_the_handoff_keeps_the_summary(
+    settings: Settings,
+) -> None:
+    left = anyio.Event()
+    session = Script(
+        [SessionError("lost"), UserTranscript("Hello?", final=True)],
+        hang=True,
+        signal_before={1: left},
+    )
+    desk = FrontDesk(session)
+
+    record = await run_call(make(session, settings), desk, audio_in=caller_leaves_after(left))
+
+    assert desk.summaries == []  # nobody left to connect
+    assert record.outcome == "missed_handoff"  # so the front desk can call back
+    assert record.handoff is not None
+    assert record.handoff.reason == "service_error"
 
 
 # --- Model-initiated transfer -------------------------------------------------------------
@@ -410,6 +751,7 @@ async def test_model_transfer_call_produces_summary(settings: Settings) -> None:
         [
             call("c1", "find_patient", {"full_name": "Ann  Lee", "date_of_birth": "1990-02-03"}),
             call("c2", "move_appointment", {"patient_id": 7, "appointment_id": 3}),
+            AudioOut(b"\x01\x00"),  # "I'm connecting you to our front desk."
             call("c3", "transfer_to_front_desk", transfer),
         ]
     )
@@ -419,6 +761,7 @@ async def test_model_transfer_call_produces_summary(settings: Settings) -> None:
 
     assert [name for _, name, _ in tools.calls] == ["find_patient", "move_appointment"]
     assert session.function_results[-1] == ("c3", {"status": "transferring"})
+    assert session.responded[-1] is False
     assert session.said == []  # the model told the caller itself
     [summary] = desk.summaries
     assert summary == HandoffSummary(
@@ -437,15 +780,37 @@ async def test_model_transfer_call_produces_summary(settings: Settings) -> None:
     assert record.outcome == "handed_off"
 
 
+@pytest.mark.parametrize(
+    "before",
+    [
+        [],
+        [AudioOut(b"\x01\x00"), SpeechStarted(), UserTranscript("A person!", final=True)],
+    ],
+    ids=["nothing said", "cut off by the caller"],
+)
+async def test_a_silent_model_transfer_gets_the_transfer_line(
+    settings: Settings, before: list[VoiceEvent]
+) -> None:
+    session = FakeVoiceSession([*before, call("c1", "transfer_to_front_desk", ASKED_FOR_PERSON)])
+    desk = FrontDesk(session)
+
+    record = await run_call(make(session, settings), desk)
+
+    assert desk.said_before_handoff == [TRANSFER_LINE]
+    assert session.conflicts == []
+    assert record.outcome == "handed_off"
+
+
 async def test_invalid_transfer_arguments_get_an_error_and_count_as_failures(
     settings: Settings,
 ) -> None:
-    session = HangingSession(
+    session = Script(
         [
             call("c1", "transfer_to_front_desk", {"reason": "bored"}),
             call("c2", "transfer_to_front_desk", {}),
             AgentTranscript(TRANSFER_LINE),
-        ]
+        ],
+        hang=True,
     )
     desk = FrontDesk(session)
 
@@ -457,6 +822,7 @@ async def test_invalid_transfer_arguments_get_an_error_and_count_as_failures(
     )
     assert "reason" in errors[0]
     assert "bored" not in errors[0]
+    assert session.responded == [True, False]
     assert [summary.reason for summary in desk.summaries] == ["repeated_failure"]
 
 
@@ -474,6 +840,7 @@ async def test_tool_calls_during_a_handoff_are_answered_without_running(
     [(call_id, output)] = session.function_results
     assert call_id == "c1"
     assert "front desk" in output["error"]
+    assert session.responded == [False]
 
 
 async def test_completed_change_clears_the_pending_appointment(settings: Settings) -> None:
@@ -487,14 +854,13 @@ async def test_completed_change_clears_the_pending_appointment(settings: Setting
             "check_availability": [ToolReply({"slots": []})],
         }
     )
-    transfer = {"reason": "asked_for_person", "summary": "Wants a person.", "urgency": "routine"}
     session = FakeVoiceSession(
         [
             call("c0", "register_patient", {"full_name": "Bo Chen", "phone": "+1-212-555-0101"}),
             call("c1", "cancel_appointment", {"appointment_id": 3}),
             call("c2", "cancel_appointment", {"appointment_id": 3, "confirm_token": "t"}),
             call("c3", "check_availability", AVAILABILITY),
-            call("c4", "transfer_to_front_desk", transfer),
+            call("c4", "transfer_to_front_desk", ASKED_FOR_PERSON),
         ]
     )
     desk = FrontDesk(session)
@@ -513,18 +879,19 @@ async def test_completed_change_clears_the_pending_appointment(settings: Setting
     ]
 
 
-# --- Barge-in -----------------------------------------------------------------------------
+# --- Barge-in and playback ----------------------------------------------------------------
 
 
 async def test_barge_in_drops_pending_audio(settings: Settings) -> None:
     forwarding = anyio.Event()  # the first chunk is on its way to the caller
     barge_in_handled = anyio.Event()
-    session = GatedSession(
+    session = Script(
         [
             AudioOut(b"a"),
             AudioOut(b"b"),
             AudioOut(b"c"),
             SpeechStarted(),
+            ResponseStarted(),
             AudioOut(b"d"),
         ],
         wait_before={3: forwarding},
@@ -545,6 +912,75 @@ async def test_barge_in_drops_pending_audio(settings: Settings) -> None:
     assert played == [b"a", b"d"]
 
 
+async def test_late_audio_of_the_interrupted_response_is_dropped(settings: Settings) -> None:
+    first_played = anyio.Event()
+    session = Script(
+        [
+            ResponseStarted(),
+            AudioOut(b"a"),
+            SpeechStarted(),
+            AudioOut(b"late"),  # sent before the service saw the caller speak
+            ResponseStarted(),
+            AudioOut(b"reply"),
+        ],
+        wait_before={2: first_played},
+    )
+    speaker = Speaker(on_play=first_played)
+
+    await run_call(make(session, settings), FrontDesk(session), speaker=speaker)
+
+    assert speaker.played == [b"a", b"reply"]
+
+
+async def test_playback_keeps_at_most_a_fifth_of_a_second_ahead(settings: Settings) -> None:
+    clock = FakeClock()
+    chunks = [bytes([n]) * ONE_SECOND for n in (1, 2, 3)]
+    session = FakeVoiceSession([AudioOut(chunk) for chunk in chunks])
+    speaker = Speaker()
+    call_ = Timed(make(session, settings, clock=clock), FrontDesk(session), speaker=speaker)
+
+    with anyio.fail_after(WAIT):
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(call_)
+            await clock.advance(0)
+            assert speaker.played == chunks[:1]
+            await clock.advance(0.5)
+            assert speaker.played == chunks[:1]  # due 0.2 s before the first one ends
+            await clock.advance(0.5)
+            assert speaker.played == chunks[:2]
+            await clock.advance(1)
+
+    assert speaker.played == chunks
+    assert call_.records[0].outcome == "completed"
+
+
+async def test_a_barge_in_drops_audio_held_back_for_pacing(settings: Settings) -> None:
+    clock = FakeClock()
+    first_played = anyio.Event()
+    chunks = [bytes([n]) * ONE_SECOND for n in (1, 2, 3)]
+    session = Script(
+        [
+            ResponseStarted(),
+            *(AudioOut(chunk) for chunk in chunks),
+            SpeechStarted(),
+            ResponseStarted(),
+            AudioOut(b"reply"),
+        ],
+        wait_before={4: first_played},
+    )
+    speaker = Speaker(on_play=first_played)
+    call_ = Timed(make(session, settings, clock=clock), FrontDesk(session), speaker=speaker)
+
+    with anyio.fail_after(WAIT):
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(call_)
+            await clock.advance(0)
+            assert speaker.played == chunks[:1]
+            await clock.advance(1)
+
+    assert speaker.played == [chunks[0], b"reply"]
+
+
 def test_output_queue_clear_reports_dropped_chunks() -> None:
     queue = OutputQueue()
     queue.put(b"a")
@@ -562,6 +998,27 @@ async def test_output_queue_ignores_audio_after_close() -> None:
 
     assert await queue.get() == b"a"
     assert await queue.get() is None
+
+
+async def test_output_queue_is_drained_once_the_player_waits_for_more() -> None:
+    queue = OutputQueue()
+    queue.put(b"a")
+    drained = anyio.Event()
+
+    async def wait_drained() -> None:
+        await queue.drained()
+        drained.set()
+
+    with anyio.fail_after(WAIT):
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(wait_drained)
+            await anyio.wait_all_tasks_blocked()
+            assert await queue.get() == b"a"
+            assert not drained.is_set()  # "a" is still being played
+            tg.start_soon(queue.get)  # the player asks for more: nothing left
+            await anyio.wait_all_tasks_blocked()
+            assert drained.is_set()
+            queue.close()
 
 
 # --- Metrics ------------------------------------------------------------------------------
@@ -604,16 +1061,22 @@ async def test_cost_and_latency_recorded(settings: Settings) -> None:
     assert record.cost_usd == Decimal("0.0832")
 
 
-async def test_a_call_without_samples_has_no_latency_and_zero_cost(settings: Settings) -> None:
-    session = FakeVoiceSession(
-        [Usage(input_audio_tokens=10, output_audio_tokens=20, text_tokens=5)]
-    )
+async def test_an_unpriced_call_records_no_cost_and_says_so_once(
+    settings: Settings, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.INFO)
+    note_unpriced_calls.cache_clear()
+    records = []
+    for _ in range(2):
+        session = FakeVoiceSession(
+            [Usage(input_audio_tokens=10, output_audio_tokens=20, text_tokens=5)]
+        )
+        records.append(await run_call(make(session, settings), FrontDesk(session)))
 
-    record = await run_call(make(session, settings), FrontDesk(session))
-
-    assert record.latency_ms_p50 is None
-    assert record.latency_ms_p95 is None
-    assert record.cost_usd == Decimal("0.0000")  # no prices configured
+    assert [record.cost_usd for record in records] == [None, None]  # not shown as $0
+    assert records[0].latency_ms_p50 is None
+    assert records[0].latency_ms_p95 is None
+    assert caplog.text.count("prices are not set") == 1
 
 
 @pytest.mark.parametrize(
@@ -629,13 +1092,14 @@ def test_call_cost_rounds_half_up_to_a_hundredth_of_a_cent(settings: Settings) -
 
     assert call_cost(TokenUsage(text_tokens=50), priced) == Decimal("0.0001")
     assert call_cost(TokenUsage(text_tokens=49), priced) == Decimal("0.0000")
+    assert call_cost(TokenUsage(text_tokens=50), settings) is None  # no prices set
 
 
 # --- Ending and cleanup -------------------------------------------------------------------
 
 
 async def test_caller_hanging_up_ends_the_call(settings: Settings) -> None:
-    session = HangingSession([])
+    session = Script([], hang=True)
     desk = FrontDesk(session)
 
     record = await run_call(
@@ -648,18 +1112,48 @@ async def test_caller_hanging_up_ends_the_call(settings: Settings) -> None:
     assert session.closed
 
 
-async def test_caller_hanging_up_during_a_handoff_skips_it(settings: Settings) -> None:
-    session = HangingSession([SessionError("lost")])
+async def test_a_call_that_is_ending_starts_no_handoff(settings: Settings) -> None:
+    clock = FakeClock()
+    session = FakeVoiceSession([AudioOut(b"\x01\x00")])  # the last words, then the end
+
+    async def stuck(pcm16: bytes) -> None:
+        await anyio.sleep_forever()
+
     desk = FrontDesk(session)
+    call_ = Timed(make(session, settings, clock=clock), desk, speaker=stuck)
 
-    record = await run_call(make(session, settings), desk, audio_in=caller_says())
+    with anyio.fail_after(WAIT):
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(call_)
+            await clock.advance(265)  # the time-limit deadline passes during the playback
+            assert session.said == []
+            await clock.advance(35)
 
-    assert record.outcome == "completed"
+    [record] = call_.records
+    assert record.handoff is None
     assert desk.summaries == []
+    assert record.outcome == "time_limit"
+
+
+async def test_duration_is_measured_before_the_session_is_closed(settings: Settings) -> None:
+    clock = FakeClock()
+
+    class SlowToClose(FakeVoiceSession):
+        async def close(self) -> None:
+            clock.jump(1.5)
+            await super().close()
+
+    session = SlowToClose([])
+
+    record = await run_call(make(session, settings, clock=clock), FrontDesk(session))
+
+    assert record.duration_seconds == 0
+    assert record.ended_at == START
+    assert session.closed
 
 
 async def test_cancelled_call_still_closes_the_session(settings: Settings) -> None:
-    session = HangingSession([])
+    session = Script([], hang=True)
 
     with anyio.move_on_after(0.05) as scope:
         await make(session, settings).run(caller_stays_on(), Speaker(), FrontDesk(session))
@@ -671,13 +1165,13 @@ async def test_cancelled_call_still_closes_the_session(settings: Settings) -> No
 async def test_unexpected_failure_ends_the_call_as_an_error(
     settings: Settings, caplog: pytest.LogCaptureFixture
 ) -> None:
-    session = HangingSession([AudioOut(b"\x01\x00")])
+    session = Script([AudioOut(b"\x01\x00")], hang=True)
     desk = FrontDesk(session)
 
     async def broken_line(pcm16: bytes) -> None:
         raise ConnectionResetError("caller socket for Ann Lee closed")
 
-    record = await run_call(make(session, settings), desk, speaker=broken_line)  # type: ignore[arg-type]
+    record = await run_call(make(session, settings), desk, speaker=broken_line)
 
     assert record.outcome == "error"
     assert desk.summaries == []
@@ -689,7 +1183,7 @@ async def test_unexpected_failure_ends_the_call_as_an_error(
 async def test_handoff_callback_failure_is_an_error(settings: Settings) -> None:
     session = FakeVoiceSession([SessionError("lost")])
 
-    async def unreachable(summary: HandoffSummary) -> None:
+    async def unreachable(summary: HandoffSummary) -> HandoffOutcome:
         raise RuntimeError("front desk offline")
 
     with anyio.fail_after(WAIT):
@@ -706,19 +1200,26 @@ async def test_logs_hold_no_personal_data(
     caplog.set_level(logging.DEBUG)
     found = ToolReply({"status": "found", "patient_id": 7, "identity_token": "identity-secret"})
     tools = ScriptedTools({"find_patient": [found], "book_appointment": [NOT_VERIFIED] * 2})
-    session = HangingSession(
+    session = Script(
         [
             UserTranscript("This is Ann Lee, born March third.", final=True),
             call("c1", "find_patient", {"full_name": "Ann Lee", "date_of_birth": "1990-03-03"}),
             call("c2", "book_appointment", BOOKING),
             call("c3", "book_appointment", BOOKING),
             AgentTranscript(TRANSFER_LINE),
-        ]
+        ],
+        hang=True,
     )
 
-    await run_call(make(session, settings, tools), FrontDesk(session))
+    record = await run_call(
+        make(session, settings, tools),
+        FrontDesk(session, answer="missed"),
+        audio_in=caller_leaves_after(session.spoken(MESSAGE_LINE)),
+    )
 
+    assert record.outcome == "missed_handoff"
     assert "repeated_failure" in caplog.text
+    assert "missed" in caplog.text
     for private in ("Ann Lee", "1990-03-03", "identity-secret", "March"):
         assert private not in caplog.text
 
@@ -730,17 +1231,21 @@ async def test_failing_event_stream_hands_off_as_service_error(settings: Setting
             yield AudioOut(b"")  # makes this an async generator
 
     session = Broken([])
-    desk = FrontDesk(session)
+    desk = FrontDesk(session, answer="missed")
 
     record = await run_call(make(session, settings), desk)
 
     assert desk.said_before_handoff == [TRANSFER_LINE]
+    assert session.said == [TRANSFER_LINE]  # no message can be taken without the session
     assert record.handoff_reason == "service_error"
+    assert record.outcome == "missed_handoff"
 
 
 async def test_failing_result_upload_hands_off_as_service_error(settings: Settings) -> None:
     class Unanswerable(FakeVoiceSession):
-        async def send_function_result(self, call_id: str, output: dict[str, Any]) -> None:
+        async def send_function_result(
+            self, call_id: str, output: dict[str, Any], *, respond: bool = True
+        ) -> None:
             raise RuntimeError("The Voice Live session is not open.")
 
     tools = ScriptedTools({"check_availability": [ToolReply({"slots": []})]})

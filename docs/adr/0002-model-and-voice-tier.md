@@ -68,7 +68,8 @@ Each call's cost is its token usage times three settings, in US dollars per mill
 `VOICE_LIVE_TEXT_USD_PER_1M`. The sum is computed in exact decimal arithmetic and rounded half
 up to $0.0001 (the precision of `calls.cost_usd`).
 
-**The defaults are 0, so cost reads $0 until the owner sets the three variables.** On
+**The defaults are 0, and with all three at 0 a call records no cost (not $0) until the owner
+sets them; the service logs this once.** On
 2026-12-11 the Azure pricing page for Speech (Voice Live section) showed the Voice Live rows
 with no amounts in the copy that could be read ("$-" in every cell, the units given as "per m
 token billing"), so no current rate was confirmed and none is used as a default.

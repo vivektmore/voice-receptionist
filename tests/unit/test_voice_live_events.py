@@ -13,6 +13,7 @@ from receptionist.voice_session import (
     AgentTranscript,
     AudioOut,
     FunctionCall,
+    ResponseStarted,
     ServerEventParser,
     SessionError,
     SpeechStarted,
@@ -22,6 +23,7 @@ from receptionist.voice_session import (
     audio_append_event,
     build_session_update,
     function_output_event,
+    response_cancel_event,
     response_create_event,
     say_event,
     session_tools,
@@ -111,6 +113,7 @@ def test_client_events_have_the_documented_shapes() -> None:
         "item": {"type": "function_call_output", "call_id": "call_123", "output": '{"slots": []}'},
     }
     assert response_create_event() == {"type": "response.create"}
+    assert response_cancel_event() == {"type": "response.cancel"}
     assert say_event("Hello there.") == {
         "type": "response.create",
         "response": {
@@ -290,12 +293,32 @@ def test_error_event_is_a_session_error(parser: ServerEventParser) -> None:
     assert parser.feed({"type": "error"}, now=1.0) == [SessionError("Unknown Voice Live error.")]
 
 
+def test_a_new_response_is_reported(parser: ServerEventParser) -> None:
+    event = {"type": "response.created", "response": {"id": "resp_2", "status": "in_progress"}}
+
+    assert parser.feed(event, now=1.0) == [ResponseStarted()]
+
+
+def test_cancelling_when_no_response_is_running_is_not_an_error(
+    parser: ServerEventParser,
+) -> None:
+    event = {
+        "type": "error",
+        "error": {
+            "type": "invalid_request_error",
+            "code": "response_cancel_not_active",
+            "message": "Cancellation failed: no active response found",
+        },
+    }
+
+    assert parser.feed(event, now=1.0) == []
+
+
 @pytest.mark.parametrize(
     "event",
     [
         {"type": "session.created", "session": {"id": "sess_1"}},
         {"type": "session.updated", "session": {}},
-        {"type": "response.created", "response": {}},
         {"type": "conversation.item.input_audio_transcription.failed", "item_id": "i"},
         {"no_type": True},
     ],

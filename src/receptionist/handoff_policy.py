@@ -10,10 +10,11 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Literal
 
+from receptionist.config import time_limit_margin
+from receptionist.errors import PatientNotFound, RuleViolation, SlotUnavailable
+
 type HandoffReason = Literal["repeated_failure", "service_error", "time_limit"]
 
-# Hand off this long before the hard cap, so the transfer line and the handoff fit in.
-TIME_LIMIT_MARGIN_SECONDS = 20
 FAILURES_BEFORE_HANDOFF = 2
 
 # Tool errors that are answers to pass on to the caller, not failures: the time was taken, a
@@ -21,18 +22,21 @@ FAILURES_BEFORE_HANDOFF = 2
 # else, so they never count towards a repeated-failure handoff. Every other error kind
 # (invalid arguments, an unverified caller, a bad confirm token, a missing appointment, an
 # idempotency conflict, an unknown tool, an internal error) counts.
+# Named from the classes, as tool replies name their error kind, so a rename stays in step.
 RELAYED_OUTCOMES: frozenset[str] = frozenset(
-    {"SlotUnavailable", "RuleViolation", "PatientNotFound"}
+    error.__name__ for error in (SlotUnavailable, RuleViolation, PatientNotFound)
 )
 
 
 @dataclass(frozen=True, slots=True)
 class CallState:
-    """What the policy looks at: time used, tool failures per tool name, and whether the
-    voice service reported an error."""
+    """What the policy looks at: time used against the cap (and the front desk's ring time,
+    which the time-limit handoff must leave room for), tool failures per tool name, and
+    whether the voice service reported an error."""
 
     elapsed_seconds: float
     max_call_seconds: int
+    handoff_ring_seconds: int
     failures_by_tool: Mapping[str, int] = field(default_factory=dict)
     session_error: bool = False
 
@@ -42,9 +46,9 @@ def counts_as_failure(error_kind: str) -> bool:
     return error_kind not in RELAYED_OUTCOMES
 
 
-def handoff_deadline(max_call_seconds: int) -> float:
-    """Seconds into the call at which the time-limit handoff starts."""
-    return float(max(0, max_call_seconds - TIME_LIMIT_MARGIN_SECONDS))
+def handoff_deadline(max_call_seconds: int, handoff_ring_seconds: int) -> float:
+    """Seconds into the call at which the time-limit handoff starts (never below 0)."""
+    return float(max(0, max_call_seconds - time_limit_margin(handoff_ring_seconds)))
 
 
 def should_force_handoff(state: CallState) -> HandoffReason | None:
@@ -53,6 +57,7 @@ def should_force_handoff(state: CallState) -> HandoffReason | None:
         return "service_error"
     if any(count >= FAILURES_BEFORE_HANDOFF for count in state.failures_by_tool.values()):
         return "repeated_failure"
-    if state.elapsed_seconds >= handoff_deadline(state.max_call_seconds):
+    deadline = handoff_deadline(state.max_call_seconds, state.handoff_ring_seconds)
+    if state.elapsed_seconds >= deadline:
         return "time_limit"
     return None

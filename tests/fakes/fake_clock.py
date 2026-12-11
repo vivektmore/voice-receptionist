@@ -28,6 +28,10 @@ class FakeClock:
         while self._elapsed < wake_at:
             await self._moved.wait()
 
+    def jump(self, seconds: float) -> None:
+        """Move time on at once, waking nobody: time that passes inside a single step."""
+        self._elapsed += seconds
+
     async def advance(self, seconds: float) -> None:
         """Let every task settle, move time on, and let every task that can run now run until
         it blocks again."""

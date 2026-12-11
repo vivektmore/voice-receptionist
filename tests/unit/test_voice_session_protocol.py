@@ -3,11 +3,13 @@ assignment to `VoiceSession` below fails the type-check if the fake drifts from 
 
 import pytest
 
-from fakes.fake_voice_session import FakeVoiceSession
+from fakes.fake_voice_session import MODEL_RESPONSE, FakeVoiceSession
 from receptionist.mcp_server import tool_specs
 from receptionist.voice_session import (
+    AgentTranscript,
     AudioOut,
     FunctionCall,
+    ResponseStarted,
     SpeechStarted,
     TransferRequest,
     VoiceEvent,
@@ -31,13 +33,45 @@ async def test_fake_session_satisfies_protocol() -> None:
     received = [event async for event in session.events()]
     await session.send_function_result("call-1", {"status": "not_found"})
     await session.say("One moment, please.")
+    await session.send_function_result("call-2", {"status": "found"}, respond=False)
     await session.close()
 
     assert received == script
     assert fake.audio_sent == [b"\x00\x00"]
-    assert fake.function_results == [("call-1", {"status": "not_found"})]
+    assert fake.function_results == [
+        ("call-1", {"status": "not_found"}),
+        ("call-2", {"status": "found"}),
+    ]
+    assert fake.responded == [True, False]
     assert fake.said == ["One moment, please."]
     assert fake.closed
+
+
+async def test_fake_session_flags_a_response_started_over_a_running_one() -> None:
+    fake = FakeVoiceSession(
+        [
+            ResponseStarted(),
+            AgentTranscript("Hello."),
+            FunctionCall(call_id="c1", name="find_patient", arguments={}),
+            FunctionCall(call_id="c2", name="find_patient", arguments={}),
+            ResponseStarted(),
+        ]
+    )
+    events = fake.events()
+
+    await anext(events)  # a response runs
+    await fake.say("Please hold.")  # cuts it off: fine
+    assert (fake.cancels, fake.conflicts) == (1, [])
+    await anext(events)  # the line ends
+    await anext(events)  # c1 and c2 come from one response
+    await fake.send_function_result("c1", {})
+    assert fake.responses == ["Please hold."]  # c2 still pending: no response yet
+    await anext(events)
+    await anext(events)  # the service starts one of its own
+    await fake.send_function_result("c2", {})
+
+    assert fake.responses == ["Please hold.", MODEL_RESPONSE]
+    assert fake.conflicts == [MODEL_RESPONSE]
 
 
 async def test_fake_session_stops_replaying_once_closed() -> None:

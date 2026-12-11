@@ -91,6 +91,7 @@ def test_prompt_states_the_rules_the_tools_rely_on() -> None:
         "pain, swelling, bleeding or an injury",
         "asks for a person",
         "911",
+        "callback number",
     ):
         assert phrase in prompt
 

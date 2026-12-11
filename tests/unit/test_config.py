@@ -46,6 +46,40 @@ def test_max_call_seconds_cannot_exceed_five_minutes(full_env: pytest.MonkeyPatc
     assert "MAX_CALL_SECONDS" in str(exc_info.value)
 
 
+@pytest.mark.parametrize(
+    ("max_call_seconds", "ring_seconds"), [("35", "20"), ("20", "20"), ("60", "45")]
+)
+def test_max_call_seconds_must_leave_room_for_the_time_limit_handoff(
+    full_env: pytest.MonkeyPatch, max_call_seconds: str, ring_seconds: str
+) -> None:
+    full_env.setenv("MAX_CALL_SECONDS", max_call_seconds)
+    full_env.setenv("HANDOFF_RING_SECONDS", ring_seconds)
+
+    with pytest.raises(SystemExit) as exc_info:
+        load_settings()
+
+    message = str(exc_info.value)
+    assert "Invalid environment variable: MAX_CALL_SECONDS" in message
+    assert "HANDOFF_RING_SECONDS" in message
+
+
+def test_the_shortest_call_that_fits_the_time_limit_handoff(
+    full_env: pytest.MonkeyPatch,
+) -> None:
+    full_env.setenv("MAX_CALL_SECONDS", "36")
+
+    assert load_settings().max_call_seconds == 36
+
+
+def test_an_invalid_ring_time_is_reported_on_its_own(full_env: pytest.MonkeyPatch) -> None:
+    full_env.setenv("HANDOFF_RING_SECONDS", "0")
+
+    with pytest.raises(SystemExit) as exc_info:
+        load_settings()
+
+    assert str(exc_info.value).startswith("Invalid environment variable: HANDOFF_RING_SECONDS")
+
+
 def test_load_settings_reads_environment(full_env: pytest.MonkeyPatch) -> None:
     settings = load_settings()
 

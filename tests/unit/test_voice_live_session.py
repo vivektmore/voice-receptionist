@@ -17,6 +17,8 @@ from receptionist.voice_session import (
     AudioOut,
     AzureVoiceLiveSession,
     FunctionCall,
+    ResponseStarted,
+    ResponseTracker,
     SessionError,
     VoiceLiveUnavailable,
     VoiceSession,
@@ -213,6 +215,148 @@ async def test_results_answered_as_each_call_arrives_still_start_one_response(
         "response.create",
     ]
     assert [event["item"]["call_id"] for event in sent[:2]] == ["call_1", "call_2"]
+
+
+def _response(kind: str, response_id: str) -> dict[str, Any]:
+    status = "in_progress" if kind == "created" else "completed"
+    return {"type": f"response.{kind}", "response": {"id": response_id, "status": status}}
+
+
+def test_response_tracker_follows_the_service_and_our_own_requests() -> None:
+    tracker = ResponseTracker()
+    assert not tracker.active
+
+    tracker.observe(_response("created", "r1"))  # the service started one (turn detection)
+    assert tracker.active
+    tracker.observe(_response("done", "r1"))
+    assert not tracker.active
+
+    tracker.create_sent()  # asked for one: running as soon as the service reads the request
+    assert tracker.active
+    tracker.observe(_response("created", "r2"))
+    assert tracker.active
+    tracker.observe(_response("done", "r2"))
+    assert not tracker.active
+
+
+def test_response_tracker_forgets_cancelled_responses() -> None:
+    tracker = ResponseTracker()
+    tracker.observe(_response("created", "r1"))
+    tracker.create_sent()
+
+    tracker.cancel_sent()
+
+    assert not tracker.active
+    tracker.create_sent()  # what we say next
+    tracker.observe(_response("done", "r1"))  # the cancelled one ends late
+    assert tracker.active
+    tracker.observe(_response("created", "r3"))
+    tracker.observe(_response("done", "r3"))
+    assert not tracker.active
+
+
+def test_response_tracker_ignores_other_events() -> None:
+    tracker = ResponseTracker()
+
+    tracker.observe({"type": "response.audio.delta", "response_id": "r1"})
+    tracker.observe({"type": "response.created"})  # no id: still counts as running
+    assert tracker.active
+    tracker.observe({"type": "response.done", "response": None})
+    assert not tracker.active
+
+
+async def _events_until_closed(session: AzureVoiceLiveSession) -> list[Any]:
+    return [event async for event in session.events()]
+
+
+async def test_say_cuts_off_a_response_in_progress_first(settings: Settings) -> None:
+    connection = FakeConnection([_response("created", "r1"), ConnectionClosed(1000, "")])
+    session = _session(settings, Connector(connection))
+    await session.open()
+    events = await _events_until_closed(session)
+    assert events[0] == ResponseStarted()
+
+    await session.say("Let me transfer you.")
+
+    assert [event["type"] for event in connection.sent[1:]] == [
+        "response.cancel",
+        "response.create",
+    ]
+    assert connection.sent[2]["response"]["pre_generated_assistant_message"]
+
+
+async def test_say_after_the_response_ended_cancels_nothing(settings: Settings) -> None:
+    connection = FakeConnection(
+        [_response("created", "r1"), _response("done", "r1"), ConnectionClosed(1000, "")]
+    )
+    session = _session(settings, Connector(connection))
+    await session.open()
+    await _events_until_closed(session)
+
+    await session.say("Let me transfer you.")
+
+    assert [event["type"] for event in connection.sent[1:]] == ["response.create"]
+
+
+async def test_say_right_after_a_result_started_a_response_cancels_it(
+    settings: Settings,
+) -> None:
+    connection = FakeConnection()
+    session = _session(settings, Connector(connection))
+    await session.open()
+
+    await session.send_function_result("call_1", {"ok": True})
+    await session.say("Let me transfer you.")
+    await session.say("Still there?")  # cuts off our own line too
+
+    assert [event["type"] for event in connection.sent[1:]] == [
+        "conversation.item.create",
+        "response.create",
+        "response.cancel",
+        "response.create",
+        "response.cancel",
+        "response.create",
+    ]
+
+
+async def test_a_result_sent_without_respond_starts_no_response(settings: Settings) -> None:
+    connection = FakeConnection(
+        [_function_call_done("call_1", "call_2"), ConnectionClosed(1000, "")]
+    )
+    session = _session(settings, Connector(connection))
+    await session.open()
+    await _events_until_closed(session)
+
+    await session.send_function_result("call_1", {"ok": True})
+    await session.send_function_result("call_2", {"error": "transferring"}, respond=False)
+    await session.say("Let me transfer you.")
+
+    assert [event["type"] for event in connection.sent[1:]] == [
+        "conversation.item.create",
+        "conversation.item.create",
+        "response.create",
+    ]
+    assert "pre_generated_assistant_message" in connection.sent[3]["response"]
+
+
+async def test_a_result_without_respond_still_clears_the_pending_gate(
+    settings: Settings,
+) -> None:
+    connection = FakeConnection(
+        [_function_call_done("call_1"), _function_call_done("call_2"), ConnectionClosed(1000, "")]
+    )
+    session = _session(settings, Connector(connection))
+    await session.open()
+    await _events_until_closed(session)
+
+    await session.send_function_result("call_1", {"ok": True}, respond=False)
+    await session.send_function_result("call_2", {"ok": True})
+
+    assert [event["type"] for event in connection.sent[1:]] == [
+        "conversation.item.create",
+        "conversation.item.create",
+        "response.create",
+    ]
 
 
 async def test_unreadable_messages_are_skipped(settings: Settings) -> None:

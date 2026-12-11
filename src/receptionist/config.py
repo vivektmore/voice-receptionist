@@ -3,10 +3,18 @@
 from decimal import Decimal
 from typing import Annotated
 
-from pydantic import Field, SecretStr, ValidationError, field_validator
+from pydantic import Field, SecretStr, ValidationError, ValidationInfo, field_validator
 from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
 MAX_CALL_SECONDS_CAP = 300
+# The time-limit handoff starts the front desk's ring time plus this many seconds before the
+# end of the call: room to say the transfer line first and, if nobody answers, a closing line.
+TIME_LIMIT_SLACK_SECONDS = 15
+
+
+def time_limit_margin(handoff_ring_seconds: int) -> int:
+    """How long before the end of the call the time-limit handoff starts."""
+    return handoff_ring_seconds + TIME_LIMIT_SLACK_SECONDS
 
 
 class Settings(BaseSettings):
@@ -26,14 +34,16 @@ class Settings(BaseSettings):
     voice_live_api_key: SecretStr
     voice_live_model: str
     voice_live_voice: str
-    # Voice Live prices in US dollars per million tokens, for each call's cost; 0 until set.
+    # Voice Live prices in US dollars per million tokens, for each call's cost. All three 0
+    # (the default) means not priced: calls then record no cost.
     # Where the numbers come from: docs/adr/0002-model-and-voice-tier.md.
     voice_live_audio_input_usd_per_1m: Decimal = Field(default=Decimal("0"), ge=0)
     voice_live_audio_output_usd_per_1m: Decimal = Field(default=Decimal("0"), ge=0)
     voice_live_text_usd_per_1m: Decimal = Field(default=Decimal("0"), ge=0)
 
-    max_call_seconds: int = Field(default=MAX_CALL_SECONDS_CAP, gt=0, le=MAX_CALL_SECONDS_CAP)
+    # The ring time comes first so that `max_call_seconds` can be checked against it.
     handoff_ring_seconds: int = Field(default=20, gt=0)
+    max_call_seconds: int = Field(default=MAX_CALL_SECONDS_CAP, gt=0, le=MAX_CALL_SECONDS_CAP)
 
     recording_container_url: str | None = None
     public_base_url: str
@@ -44,6 +54,18 @@ class Settings(BaseSettings):
         # Env vars hold a plain comma-separated list rather than JSON.
         if isinstance(value, str):
             return [number.strip() for number in value.split(",") if number.strip()]
+        return value
+
+    @field_validator("max_call_seconds")
+    @classmethod
+    def _leaves_room_for_the_time_limit_handoff(cls, value: int, info: ValidationInfo) -> int:
+        ring_seconds = info.data.get("handoff_ring_seconds")
+        if ring_seconds is not None and value <= time_limit_margin(ring_seconds):
+            raise ValueError(
+                f"must be more than {time_limit_margin(ring_seconds)} s: the time-limit "
+                f"handoff starts HANDOFF_RING_SECONDS + {TIME_LIMIT_SLACK_SECONDS} s before "
+                "the end of the call"
+            )
         return value
 
 

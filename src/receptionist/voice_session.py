@@ -5,8 +5,13 @@ over the Azure Voice Live WebSocket (through the `azure-ai-voicelive` SDK, which
 URL, API version and `api-key` header); the test suite has a scripted fake.
 
 The wire format lives in pure functions, testable without a network: `build_session_update`
-and the other `*_event` builders make the client events, and `ServerEventParser` maps server
-events to `VoiceEvent`s. The session class only moves those dicts over the connection.
+and the other `*_event` builders make the client events, `ServerEventParser` maps server
+events to `VoiceEvent`s, and `ResponseTracker` follows whether a response is running. The
+session class only moves those dicts over the connection.
+
+The service runs one response at a time and rejects a request for another while one runs.
+So `say()` first cuts off a running response, and `send_function_result(..., respond=False)`
+answers a call without asking for a new response (for a call that is being handed off).
 
 Event shapes follow the Voice Live API reference, version 2026-04-10. The API key is a
 `SecretStr` until the moment it is handed to the SDK, and never appears in logs or errors.
@@ -43,6 +48,8 @@ CONNECT_ATTEMPTS = 3
 CONNECT_BUDGET_SECONDS = 5.0
 CLOSE_TIMEOUT_SECONDS = 2.0
 TRANSFER_TOOL = "transfer_to_front_desk"
+# The service's answer to a `response.cancel` that found nothing running: harmless.
+CANCEL_NOT_ACTIVE = "response_cancel_not_active"
 
 
 # --- Events the session yields ------------------------------------------------------------
@@ -85,6 +92,12 @@ class SpeechStarted:
 
 
 @dataclass(frozen=True, slots=True)
+class ResponseStarted:
+    """The agent started a new response. Audio after a barge-in that comes before the next
+    `ResponseStarted` belongs to the response the caller interrupted."""
+
+
+@dataclass(frozen=True, slots=True)
 class TurnLatency:
     """Time from the end of the caller's speech to the first agent audio of the reply."""
 
@@ -113,6 +126,7 @@ type VoiceEvent = (
     | UserTranscript
     | AgentTranscript
     | SpeechStarted
+    | ResponseStarted
     | TurnLatency
     | Usage
     | SessionError
@@ -130,12 +144,15 @@ class VoiceSession(Protocol):
         """Events until the session ends."""
         ...
 
-    async def send_function_result(self, call_id: str, output: dict[str, Any]) -> None:
-        """Answer a `FunctionCall`; the agent goes on once every pending call is answered."""
+    async def send_function_result(
+        self, call_id: str, output: dict[str, Any], *, respond: bool = True
+    ) -> None:
+        """Answer a `FunctionCall`. With `respond`, the agent goes on once every pending call
+        is answered; without it the agent stays quiet (the call is being handed off)."""
         ...
 
     async def say(self, text: str) -> None:
-        """Have the agent speak exactly `text`."""
+        """Have the agent speak exactly `text`, cutting off any response in progress."""
         ...
 
     async def close(self) -> None: ...
@@ -230,6 +247,11 @@ def response_create_event() -> dict[str, Any]:
     return {"type": "response.create"}
 
 
+def response_cancel_event() -> dict[str, Any]:
+    """Cancel the response in progress."""
+    return {"type": "response.cancel"}
+
+
 def say_event(text: str) -> dict[str, Any]:
     """A response that speaks `text` word for word (a pre-generated assistant message)."""
     return {
@@ -270,6 +292,8 @@ class ServerEventParser:
             case "input_audio_buffer.speech_stopped":
                 self._speech_stopped_at = now
                 return []
+            case "response.created":
+                return [ResponseStarted()]
             case "conversation.item.input_audio_transcription.delta":
                 return [UserTranscript(str(event.get("delta", "")), final=False)]
             case "conversation.item.input_audio_transcription.completed":
@@ -279,8 +303,11 @@ class ServerEventParser:
             case "response.done":
                 return _response_done(event.get("response") or {})
             case "error":
-                message = (event.get("error") or {}).get("message")
-                return [SessionError(str(message or "Unknown Voice Live error."))]
+                error = event.get("error") or {}
+                if error.get("code") == CANCEL_NOT_ACTIVE:
+                    logger.debug("Voice Live had no response to cancel")
+                    return []
+                return [SessionError(str(error.get("message") or "Unknown Voice Live error."))]
             case _:
                 return []
 
@@ -290,6 +317,42 @@ class ServerEventParser:
         elapsed = now - self._speech_stopped_at
         self._speech_stopped_at = None
         return [TurnLatency(ms=round(elapsed * 1000))]
+
+
+@dataclass
+class ResponseTracker:
+    """Whether a response is running, as the service will see it when it reads our next event.
+
+    The service reads client events in order, so a response we asked for runs from the
+    moment we send the request; one it starts itself (turn detection) runs from its
+    `response.created`. Each runs until its `response.done`, or until we cancel it.
+    """
+
+    _running: set[str] = field(default_factory=set, init=False)
+    _requested: int = field(default=0, init=False)
+
+    @property
+    def active(self) -> bool:
+        return bool(self._running) or self._requested > 0
+
+    def observe(self, event: Mapping[str, Any]) -> None:
+        """Follow a server event."""
+        kind = event.get("type")
+        if kind not in ("response.created", "response.done"):
+            return
+        response_id = str((event.get("response") or {}).get("id") or "")
+        if kind == "response.created":
+            self._requested = max(0, self._requested - 1)
+            self._running.add(response_id)
+        else:
+            self._running.discard(response_id)
+
+    def create_sent(self) -> None:
+        self._requested += 1
+
+    def cancel_sent(self) -> None:
+        self._running.clear()
+        self._requested = 0
 
 
 def _response_done(response: Mapping[str, Any]) -> list[VoiceEvent]:
@@ -399,6 +462,7 @@ class AzureVoiceLiveSession:
         self._clock = clock
         self._budget = connect_budget_seconds
         self._parser = ServerEventParser()
+        self._responses = ResponseTracker()
         self._connection: VoiceLiveConnection | None = None
         self._closed = False
         self._pending_calls: set[str] = set()
@@ -478,6 +542,7 @@ class AzureVoiceLiveSession:
             if not isinstance(event, dict):
                 logger.warning("Ignored a Voice Live message that is not a JSON object")
                 continue
+            self._responses.observe(event)
             voice_events = self._parser.feed(event, self._clock())
             # All function calls of a response arrive in its one `response.done`. Register them
             # all before yielding any, so a consumer that answers each call as it arrives does
@@ -490,15 +555,27 @@ class AzureVoiceLiveSession:
             for voice_event in voice_events:
                 yield voice_event
 
-    async def send_function_result(self, call_id: str, output: dict[str, Any]) -> None:
-        """Send the result; the next response starts once every pending call has one."""
+    async def send_function_result(
+        self, call_id: str, output: dict[str, Any], *, respond: bool = True
+    ) -> None:
+        """Send the result. With `respond`, the next response starts once every pending call
+        has a result; without it, no response is asked for."""
         await self._send(function_output_event(call_id, output))
         self._pending_calls.discard(call_id)
-        if not self._pending_calls:
-            await self._send(response_create_event())
+        if respond and not self._pending_calls:
+            await self._start_response(response_create_event())
 
     async def say(self, text: str) -> None:
-        await self._send(say_event(text))
+        """Speak `text` word for word, cutting off a running response first (the service
+        rejects a second one)."""
+        if self._responses.active:
+            await self._send(response_cancel_event())
+            self._responses.cancel_sent()
+        await self._start_response(say_event(text))
+
+    async def _start_response(self, event: Mapping[str, Any]) -> None:
+        await self._send(event)
+        self._responses.create_sent()
 
     async def close(self) -> None:
         if self._connection is not None and not self._closed:

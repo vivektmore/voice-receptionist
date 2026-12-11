@@ -1,11 +1,13 @@
 """One call: the caller's audio, the voice session and the clinic tools, tied together.
 
-`CallOrchestrator.run` runs four tasks in one task group until the call ends:
+`CallOrchestrator.run` runs four tasks in one task group, plus the call's own course:
 - caller audio in: from the caller's connection to the voice session;
 - session events: tool calls, transcripts, timings, usage and errors;
-- agent audio out: from a small output queue to the caller. A caller who starts speaking
-  (barge-in) drops whatever agent audio is queued but not yet forwarded;
-- the clock: the time-limit handoff 20 s before `MAX_CALL_SECONDS`, and a hard stop at it.
+- agent audio out: from a small output queue to the caller, paced to real time (at most
+  `PLAYBACK_LEAD_SECONDS` ahead), so a caller who starts speaking (barge-in) can still drop
+  what is queued; audio of the interrupted response that arrives late is dropped too;
+- the clock: the time-limit handoff `HANDOFF_RING_SECONDS + 15` s before `MAX_CALL_SECONDS`,
+  and a hard stop at it.
 
 Every `FunctionCall` gets a result, whatever happens (success, a domain error, invalid
 arguments, an unknown tool, an internal error, a handoff), because the session holds the
@@ -13,18 +15,22 @@ next response until every call of the current one is answered. Clinic tools run 
 same dispatch as the MCP server, with this call's id, so the audit rows, identity tokens and
 confirm tokens are tied to the call.
 
-The call ends when the session or the caller's audio ends, when the agent hands off, or at
-the hard stop. A handoff happens when the model calls `transfer_to_front_desk`, or when the
-handoff policy forces one (a service error, the same tool failing twice, the time limit):
-the agent first says the transfer line, then the summary goes to the front desk. The voice
-session is closed before the handoff and on every way out, cancellation included. After the
-hard stop the call simply ends; once the summary has been handed over the front desk owns
-the call, and the time cap no longer applies.
+A handoff happens when the model calls `transfer_to_front_desk`, or when the handoff policy
+forces one (a service error, the same tool failing twice, the time limit). From then on no
+tool result asks the agent for a response. The agent says the transfer line (unless the
+model already spoke to the caller), and the summary goes to the front desk while the call is
+still up and under the time cap. If the desk answers, the voice session is closed. If nobody
+answers, the agent says so and takes a short message (name, callback number, reason), after
+telling an urgent caller about 911 first; near the time cap it says a closing line instead.
+
+The call also ends when the caller hangs up, when the session ends, or at the hard stop.
+The voice session is closed on every way out, cancellation included.
 
 Logs carry ids, tool names, reasons, counts and timings, never what the caller said or
 any argument value, which could be personal data.
 """
 
+import functools
 import logging
 import math
 import re
@@ -58,10 +64,12 @@ from receptionist.mcp_server import (
     invoke_tool,
 )
 from receptionist.voice_session import (
+    SAMPLE_RATE_HZ,
     TRANSFER_TOOL,
     AgentTranscript,
     AudioOut,
     FunctionCall,
+    ResponseStarted,
     SessionError,
     SpeechStarted,
     TransferRequest,
@@ -74,11 +82,33 @@ from receptionist.voice_session import (
 
 logger = logging.getLogger(__name__)
 
+# What the agent says, word for word, around a handoff.
 TRANSFER_LINE = "Let me transfer you to our front desk."
-# How long to let the transfer line play before handing off anyway.
-TRANSFER_LINE_TIMEOUT_SECONDS = 10.0
+EMERGENCY_LINE = (
+    "If this is severe, please hang up and call 911 or go to the nearest emergency room."
+)
+MESSAGE_LINE = (
+    "I'm sorry, nobody at the front desk can take your call right now. I can take a "
+    "message: may I have your name, a callback number and the reason for your call?"
+)
+CLOSING_LINE = (
+    "I'm sorry, nobody at the front desk can take your call right now, and this call has "
+    "reached its time limit. Please call us again later. Thank you for calling, goodbye."
+)
+# How long to wait for a line to be heard back before going on anyway.
+LINE_TIMEOUT_SECONDS = 10.0
 CLOSE_TIMEOUT_SECONDS = 2.0
+# Agent audio goes to the caller at most this far ahead of real time, so that the rest stays
+# in the queue, where a barge-in can still drop it.
+PLAYBACK_LEAD_SECONDS = 0.2
+PCM16_BYTES_PER_SECOND = SAMPLE_RATE_HZ * 2  # mono
+# Tool results once a handoff is under way (the agent is not asked to respond) and once the
+# front desk missed it (the agent goes on taking a message).
 TRANSFERRING = "The call is being transferred to the front desk; do not call any more tools."
+TAKE_A_MESSAGE = (
+    "The front desk cannot take the call. Do not call tools: take the caller's name, "
+    "callback number and reason, then end the call politely."
+)
 TRANSFER_STARTED = {"status": "transferring"}
 COST_QUANTUM = Decimal("0.0001")  # the precision of `calls.cost_usd`
 TOKENS_PER_PRICE_UNIT = Decimal(1_000_000)
@@ -90,10 +120,11 @@ _NOT_ATTEMPTED = frozenset({"InvalidArguments", "UnknownTool"})
 
 type TransferReason = Literal["emergency", "asked_for_person", "cannot_help"]
 type SummaryReason = HandoffReason | TransferReason
-type CallOutcome = Literal["completed", "handed_off", "time_limit", "error"]
+type CallOutcome = Literal["completed", "handed_off", "missed_handoff", "time_limit", "error"]
+type HandoffOutcome = Literal["answered", "missed"]
 type ToolInvoker = Callable[[int, str, dict[str, Any]], Awaitable[ToolReply]]
 type AudioSink = Callable[[bytes], Awaitable[None]]
-type HandoffSink = Callable[["HandoffSummary"], Awaitable[None]]
+type HandoffSink = Callable[["HandoffSummary"], Awaitable[HandoffOutcome]]
 
 
 # --- What a call produces -----------------------------------------------------------------
@@ -144,8 +175,13 @@ class HandoffSummary(_Record):
 
 
 class CallRecord(_Record):
-    """What the calls page shows. `ended_at` and `duration_seconds` cover the agent's part of
-    the call, up to the handoff; `handoff` is set when a summary was handed over."""
+    """What the calls page shows.
+
+    `ended_at` and `duration_seconds` run until the front desk answered or the agent's part
+    ended. `handoff` is set whenever a handoff was decided, also when it was never answered
+    (outcome `missed_handoff`, so the front desk can call back) or the call ended first.
+    `cost_usd` is None when no prices are configured, so an unpriced call never reads $0.
+    """
 
     call_id: int
     channel: CallChannel
@@ -158,7 +194,7 @@ class CallRecord(_Record):
     latency_ms_p50: int | None
     latency_ms_p95: int | None
     usage: TokenUsage
-    cost_usd: Decimal
+    cost_usd: Decimal | None
 
     @property
     def handoff_reason(self) -> SummaryReason | None:
@@ -178,15 +214,28 @@ def percentile(samples: Sequence[int], pct: float) -> int | None:
     return ordered[rank - 1]
 
 
-def call_cost(usage: TokenUsage, settings: Settings) -> Decimal:
+def call_cost(usage: TokenUsage, settings: Settings) -> Decimal | None:
     """Tokens times the configured per-million prices, in exact decimal arithmetic, rounded
-    half up to $0.0001."""
+    half up to $0.0001; None when no price is set."""
+    prices = (
+        settings.voice_live_audio_input_usd_per_1m,
+        settings.voice_live_audio_output_usd_per_1m,
+        settings.voice_live_text_usd_per_1m,
+    )
+    if not any(prices):
+        return None
     total = (
         usage.input_audio_tokens * settings.voice_live_audio_input_usd_per_1m
         + usage.output_audio_tokens * settings.voice_live_audio_output_usd_per_1m
         + usage.text_tokens * settings.voice_live_text_usd_per_1m
     ) / TOKENS_PER_PRICE_UNIT
     return total.quantize(COST_QUANTUM, rounding=ROUND_HALF_UP)
+
+
+@functools.cache
+def note_unpriced_calls() -> None:
+    """Say once per process that calls are not priced."""
+    logger.info("Voice Live prices are not set (VOICE_LIVE_*_USD_PER_1M), so calls record no cost")
 
 
 def _words(text: str) -> list[str]:
@@ -237,11 +286,13 @@ def clinic_tools(engine: Engine, settings: Settings) -> ToolInvoker:
 
 class OutputQueue:
     """Agent audio waiting to be forwarded to the caller. `clear()` drops what is waiting
-    (barge-in); `close()` lets the forwarder finish what is left and stop."""
+    (barge-in); `close()` lets the forwarder finish what is left and stop; `drained()` waits
+    until the forwarder has taken everything and waits for more."""
 
     def __init__(self) -> None:
         self._chunks: deque[bytes] = deque()
         self._ready = anyio.Event()
+        self._idle = anyio.Event()  # set while the forwarder waits with nothing queued
         self._closed = False
 
     def put(self, pcm16: bytes) -> None:
@@ -249,6 +300,8 @@ class OutputQueue:
             return
         self._chunks.append(pcm16)
         self._ready.set()
+        if self._idle.is_set():
+            self._idle = anyio.Event()
 
     def clear(self) -> int:
         """Drop every chunk not yet taken; returns how many were dropped."""
@@ -260,14 +313,24 @@ class OutputQueue:
         self._closed = True
         self._ready.set()
 
+    @property
+    def finished(self) -> bool:
+        """Closed, and everything in it taken."""
+        return self._closed and not self._chunks
+
     async def get(self) -> bytes | None:
         """The next chunk, or None once the queue is closed and empty."""
         while not self._chunks:
             if self._closed:
                 return None
             self._ready = anyio.Event()
+            self._idle.set()
             await self._ready.wait()
         return self._chunks.popleft()
+
+    async def drained(self) -> None:
+        while not self._idle.is_set():
+            await self._idle.wait()
 
 
 # --- The orchestrator ---------------------------------------------------------------------
@@ -293,25 +356,34 @@ class CallOrchestrator:
         self._tools = tools
         self._clock: Clock = clock or SystemClock()
         self._ran = False
-        self._task_group: anyio.abc.TaskGroup | None = None
         self._started = 0.0
-        # Ending the conversation.
-        self._end = anyio.Event()
-        self._played = anyio.Event()
-        self._output = OutputQueue()
+        # How the call stands. `_notify()` wakes whoever waits for a change.
+        self._changed = anyio.Event()
+        self._conduct_scope = anyio.CancelScope()
         self._caller_left = False
+        self._session_over = False
+        self._settled = False  # the call ends without a handoff; none can start now
+        self._out_of_time = False  # past the time-limit handoff deadline
         self._upload_failed = False
-        self._saying_line = False
-        self._line_finished = anyio.Event()  # heard back, or nothing more will be heard
-        self._line_done = anyio.Event()  # the transfer line step is over, either way
+        self._line: list[str] = []  # the words of the line the agent is saying, if any
+        self._line_heard = False
+        # Agent audio.
+        self._output = OutputQueue()
+        self._played = anyio.Event()
+        self._muted = False  # after a barge-in, until the next response starts
+        self._agent_spoke = False  # agent audio since the caller last started speaking
         # What the call has seen.
         self._transcript: list[TranscriptTurn] = []
         self._latencies: list[int] = []
         self._usage = TokenUsage()
         self._failures: Counter[str] = Counter()
         self._session_error = False
-        # For the handoff summary.
+        # The handoff.
         self._handoff_reason: SummaryReason | None = None
+        self._say_transfer_line = False
+        self._handoff: HandoffSummary | None = None
+        self._handoff_outcome: CallOutcome | None = None
+        self._taking_message = False
         self._urgency: Literal["routine", "urgent"] = "routine"
         self._caller_need: str | None = None
         self._caller_name: str | None = None
@@ -325,38 +397,58 @@ class CallOrchestrator:
         audio_out: AudioSink,
         on_handoff: HandoffSink,
     ) -> CallRecord:
-        """Run the call to its end and return its record. `audio_in` ends when the caller
-        hangs up; `audio_out` plays agent audio to the caller; `on_handoff` gets the summary
-        when the call goes to the front desk. Both directions are PCM16, 24 kHz, mono."""
+        """Run the call to its end and return its record.
+
+        `audio_in` ends when the caller hangs up. `audio_out` plays agent audio to the
+        caller; it may write each chunk at once, because the orchestrator paces playback to
+        real time itself. Both directions are PCM16, 24 kHz, mono.
+
+        `on_handoff` gets the summary when the call goes to the front desk, while the call is
+        still up and within its time cap: it rings the desk and says whether it was
+        "answered" (the voice session is then closed and the desk has the caller) or
+        "missed" (the agent takes a message). It is cancelled if the caller hangs up or the
+        call reaches its hard stop.
+        """
         if self._ran:
             raise RuntimeError("A CallOrchestrator runs one call only.")
         self._ran = True
         started_at = self._clock.now()
         self._started = self._clock.monotonic()
         logger.info("Call %s started (%s)", self._call_id, self._channel)
-        outcome: CallOutcome = "completed"
+        failed = False
         hard_stopped = False
         try:
-            hard_stopped = await self._converse(audio_in, audio_out)
-        except Exception as exc:
-            logger.error("Call %s failed: %s", self._call_id, _exception_types(exc))
-            outcome = "error"
+            try:
+                hard_stopped = await self._converse(audio_in, audio_out, on_handoff)
+            except Exception as exc:
+                logger.error("Call %s failed: %s", self._call_id, _exception_types(exc))
+                failed = True
+            duration = round(self._elapsed(), 3)
+            ended_at = self._clock.now()
         finally:
             await self._close_session()
-        duration = round(self._elapsed(), 3)
-        ended_at = self._clock.now()
 
-        handoff: HandoffSummary | None = None
-        if outcome == "error":
-            pass
+        outcome: CallOutcome
+        if failed:
+            outcome = "error"
+        elif self._handoff_outcome is not None:
+            outcome = self._handoff_outcome
         elif hard_stopped:
+            outcome = "time_limit"
+        elif self._handoff_reason is not None:
+            outcome = "missed_handoff"  # the caller hung up before anyone answered
+        else:
+            outcome = "completed"
+        if hard_stopped:
             logger.warning(
                 "Call %s reached its %s s limit", self._call_id, self._settings.max_call_seconds
             )
-            outcome = "time_limit"
-        elif self._handoff_reason is not None and not self._caller_left:
+        handoff = self._handoff
+        if handoff is None and self._handoff_reason is not None:
             handoff = self._summary(self._handoff_reason)
-            outcome = await self._hand_off(handoff, on_handoff)
+        cost = call_cost(self._usage, self._settings)
+        if cost is None:
+            note_unpriced_calls()
 
         record = CallRecord(
             call_id=self._call_id,
@@ -370,7 +462,7 @@ class CallOrchestrator:
             latency_ms_p50=percentile(self._latencies, 50),
             latency_ms_p95=percentile(self._latencies, 95),
             usage=self._usage,
-            cost_usd=call_cost(self._usage, self._settings),
+            cost_usd=cost,
         )
         logger.info(
             "Call %s ended: outcome=%s handoff_reason=%s duration_s=%.1f latency_ms_p50=%s "
@@ -392,23 +484,57 @@ class CallOrchestrator:
 
     # --- The conversation -----------------------------------------------------------------
 
-    async def _converse(self, audio_in: AsyncIterator[bytes], audio_out: AudioSink) -> bool:
-        """Run until the conversation ends; True if the hard stop ended it."""
+    async def _converse(
+        self, audio_in: AsyncIterator[bytes], audio_out: AudioSink, on_handoff: HandoffSink
+    ) -> bool:
+        """Run until the call ends; True if the hard stop ended it."""
         with anyio.CancelScope() as deadline:
             async with anyio.create_task_group() as task_group:
-                self._task_group = task_group
                 task_group.start_soon(self._pump_caller_audio, audio_in)
                 task_group.start_soon(self._consume_events)
                 task_group.start_soon(self._play, audio_out)
                 task_group.start_soon(self._watch_the_clock, deadline)
-                await self._end.wait()
-                if self._saying_line and not self._caller_left:
-                    await self._line_done.wait()
-                self._output.close()
-                if not self._caller_left:
+                # Cancelled when the caller hangs up: nothing is left to say or play.
+                with self._conduct_scope:
+                    await self._conduct(on_handoff)
+                    self._output.close()
                     await self._played.wait()
                 task_group.cancel_scope.cancel()
         return deadline.cancelled_caught
+
+    async def _conduct(self, on_handoff: HandoffSink) -> None:
+        """The call's course: talk until the session ends or a handoff is decided."""
+        await self._wait_until(lambda: self._session_over or self._handoff_reason is not None)
+        if self._handoff_reason is None:
+            self._settled = True
+            return
+        if self._say_transfer_line:
+            await self._speak(TRANSFER_LINE)
+        await self._output.drained()  # the caller hears the agent out before it rings
+        self._handoff = self._summary(self._handoff_reason)
+        try:
+            answer = await on_handoff(self._handoff)
+        except Exception as exc:
+            logger.error("Call %s: the handoff failed: %s", self._call_id, type(exc).__name__)
+            self._handoff_outcome = "error"
+            return
+        if answer == "answered":
+            logger.info("Call %s: handed off (reason=%s)", self._call_id, self._handoff.reason)
+            self._handoff_outcome = "handed_off"
+            self._output.clear()  # the front desk has the caller now
+            return
+        logger.warning("Call %s: the front desk missed the handoff", self._call_id)
+        self._handoff_outcome = "missed_handoff"
+        if self._session_over:
+            return
+        if not self._out_of_time:
+            self._taking_message = True
+            first = f"{EMERGENCY_LINE} " if self._urgency == "urgent" else ""
+            await self._say(first + MESSAGE_LINE)
+            await self._wait_until(lambda: self._session_over or self._out_of_time)
+            if self._session_over:
+                return
+        await self._speak(CLOSING_LINE)
 
     async def _pump_caller_audio(self, audio_in: AsyncIterator[bytes]) -> None:
         async for chunk in audio_in:
@@ -424,7 +550,7 @@ class CallOrchestrator:
                 self._service_failed()
         logger.info("Call %s: the caller hung up", self._call_id)
         self._caller_left = True
-        self._end.set()
+        self._conduct_scope.cancel()
 
     async def _consume_events(self) -> None:
         try:
@@ -435,38 +561,59 @@ class CallOrchestrator:
                 "Call %s: reading session events failed: %s", self._call_id, type(exc).__name__
             )
             self._service_failed()
-        # Nothing more will be heard, so the transfer line cannot be waited for either.
-        self._line_finished.set()
-        self._end.set()
+        self._session_over = True
+        self._notify()
 
     async def _play(self, audio_out: AudioSink) -> None:
-        while (chunk := await self._output.get()) is not None:
+        """Forward agent audio, keeping at most `PLAYBACK_LEAD_SECONDS` ahead of real time."""
+        played_until = self._clock.monotonic()  # when the audio forwarded so far ends
+        while True:
+            ahead = played_until - self._clock.monotonic()
+            if ahead > PLAYBACK_LEAD_SECONDS and not self._output.finished:
+                await self._clock.sleep(ahead - PLAYBACK_LEAD_SECONDS)
+            chunk = await self._output.get()
+            if chunk is None:
+                break
+            played_until = max(played_until, self._clock.monotonic())
+            played_until += len(chunk) / PCM16_BYTES_PER_SECOND
             await audio_out(chunk)
         self._played.set()
 
     async def _watch_the_clock(self, deadline: anyio.CancelScope) -> None:
         limit = self._settings.max_call_seconds
-        await self._clock.sleep(handoff_deadline(limit) - self._elapsed())
+        ring = self._settings.handoff_ring_seconds
+        await self._clock.sleep(handoff_deadline(limit, ring) - self._elapsed())
+        self._out_of_time = True
         self._check_policy()
+        self._notify()
         await self._clock.sleep(limit - self._elapsed())
         deadline.cancel()
 
     async def _handle(self, event: VoiceEvent) -> None:
         match event:
             case AudioOut(pcm16=pcm16):
-                self._output.put(pcm16)
+                if self._muted:
+                    logger.debug("Call %s: dropped late audio after a barge-in", self._call_id)
+                else:
+                    self._output.put(pcm16)
+                    self._agent_spoke = True
             case SpeechStarted():
+                self._muted = True
+                self._agent_spoke = False
                 dropped = self._output.clear()
                 if dropped:
                     logger.debug("Call %s: barge-in dropped %d chunks", self._call_id, dropped)
+            case ResponseStarted():
+                self._muted = False
             case UserTranscript(text=text, final=True):
                 self._turn("caller", text)
             case UserTranscript():
                 pass  # partial: the final transcript follows
             case AgentTranscript(text=text):
                 self._turn("agent", text)
-                if self._saying_line and _words(text) == _words(TRANSFER_LINE):
-                    self._line_finished.set()
+                if self._line and _words(text) == self._line:
+                    self._line_heard = True
+                    self._notify()
             case TurnLatency(ms=ms):
                 self._latencies.append(ms)
             case Usage():
@@ -485,16 +632,19 @@ class CallOrchestrator:
     # --- Tool calls -----------------------------------------------------------------------
 
     async def _answer(self, call: FunctionCall) -> None:
-        if self._handoff_reason is not None or self._end.is_set():
-            await self._reply(call.call_id, {"error": TRANSFERRING})
+        if self._taking_message:
+            await self._reply(call.call_id, {"error": TAKE_A_MESSAGE})
+            return
+        if self._handoff_reason is not None:
+            await self._reply(call.call_id, {"error": TRANSFERRING}, respond=False)
             return
         if call.name == TRANSFER_TOOL:
             await self._transfer(call)
             return
         reply = await self._run_tool(call.name, call.arguments)
         self._remember(call.name, call.arguments, reply)
-        await self._reply(call.call_id, reply.payload)
         self._check_policy()
+        await self._reply(call.call_id, reply.payload, respond=self._handoff_reason is None)
 
     async def _run_tool(self, name: str, arguments: dict[str, Any]) -> ToolReply:
         try:
@@ -504,9 +654,11 @@ class CallOrchestrator:
             logger.error("Call %s: tool %s failed: %s", self._call_id, label, type(exc).__name__)
             return ToolReply({"error": GENERIC_ERROR}, error_kind=INTERNAL_ERROR)
 
-    async def _reply(self, call_id: str, output: dict[str, Any]) -> None:
+    async def _reply(self, call_id: str, output: dict[str, Any], *, respond: bool = True) -> None:
+        """Send a result. Once a handoff is decided, results ask for no response: the agent
+        must not talk over the transfer line or start another response."""
         try:
-            await self._session.send_function_result(call_id, output)
+            await self._session.send_function_result(call_id, output, respond=respond)
         except Exception as exc:
             logger.error(
                 "Call %s: sending a tool result failed: %s", self._call_id, type(exc).__name__
@@ -520,10 +672,11 @@ class CallOrchestrator:
             message = f"Invalid arguments for {TRANSFER_TOOL}: {describe_invalid_arguments(exc)}"
             self._failures[TRANSFER_TOOL] += 1
             logger.warning("Call %s: %s with invalid arguments", self._call_id, TRANSFER_TOOL)
-            await self._reply(call.call_id, {"error": message})
             self._check_policy()
+            await self._reply(
+                call.call_id, {"error": message}, respond=self._handoff_reason is None
+            )
             return
-        self._handoff_reason = request.reason
         self._urgency = request.urgency
         self._caller_need = request.summary
         logger.info(
@@ -532,8 +685,9 @@ class CallOrchestrator:
             request.reason,
             request.urgency,
         )
-        await self._reply(call.call_id, dict(TRANSFER_STARTED))
-        self._end.set()
+        # The model is told to tell the caller first; if it did not, the agent says the line.
+        self._decide_handoff(request.reason, say_transfer_line=not self._agent_spoke)
+        await self._reply(call.call_id, dict(TRANSFER_STARTED), respond=False)
 
     def _remember(self, name: str, arguments: dict[str, Any], reply: ToolReply) -> None:
         """Note what the call reached, for the handoff summary; tokens are never kept."""
@@ -578,43 +732,26 @@ class CallOrchestrator:
         state = CallState(
             elapsed_seconds=self._elapsed(),
             max_call_seconds=self._settings.max_call_seconds,
+            handoff_ring_seconds=self._settings.handoff_ring_seconds,
             failures_by_tool=dict(self._failures),
             session_error=self._session_error,
         )
         reason = should_force_handoff(state)
-        if reason is None or self._handoff_reason is not None or self._end.is_set():
+        if reason is not None and self._handoff_reason is None:
+            self._urgency = "routine"
+            self._decide_handoff(reason, say_transfer_line=True)
+
+    def _decide_handoff(self, reason: SummaryReason, *, say_transfer_line: bool) -> None:
+        """Hand off for `reason`, unless a handoff is already decided or the call is ending
+        without one (the caller left, or the session ended)."""
+        if self._handoff_reason is not None or self._settled or self._caller_left:
             return
         self._handoff_reason = reason
-        self._urgency = "routine"
-        self._saying_line = True
+        self._say_transfer_line = say_transfer_line
+        if say_transfer_line:
+            self._expect(TRANSFER_LINE)
         logger.warning("Call %s: handing off to the front desk (reason=%s)", self._call_id, reason)
-        if self._task_group is None:  # pragma: no cover - only called while conversing
-            raise RuntimeError("The call is not running.")
-        self._task_group.start_soon(self._say_transfer_line)
-
-    async def _say_transfer_line(self) -> None:
-        """Say the transfer line and wait until it has been spoken, at most
-        `TRANSFER_LINE_TIMEOUT_SECONDS`; a line that cannot be said is skipped."""
-        async with anyio.create_task_group() as task_group:
-            task_group.start_soon(self._stop_waiting_after, task_group.cancel_scope)
-            try:
-                await self._session.say(TRANSFER_LINE)
-            except Exception as exc:
-                logger.error(
-                    "Call %s: the transfer line could not be said: %s",
-                    self._call_id,
-                    type(exc).__name__,
-                )
-            else:
-                await self._line_finished.wait()
-            task_group.cancel_scope.cancel()
-        self._line_done.set()
-        self._end.set()
-
-    async def _stop_waiting_after(self, scope: anyio.CancelScope) -> None:
-        await self._clock.sleep(TRANSFER_LINE_TIMEOUT_SECONDS)
-        logger.warning("Call %s: the transfer line was not heard back in time", self._call_id)
-        scope.cancel()
+        self._notify()
 
     def _summary(self, reason: SummaryReason) -> HandoffSummary:
         return HandoffSummary(
@@ -627,16 +764,49 @@ class CallOrchestrator:
             pending_appointment=self._pending,
         )
 
-    async def _hand_off(self, summary: HandoffSummary, on_handoff: HandoffSink) -> CallOutcome:
-        try:
-            await on_handoff(summary)
-        except Exception as exc:
-            logger.error("Call %s: the handoff failed: %s", self._call_id, type(exc).__name__)
-            return "error"
-        logger.info("Call %s: handed off (reason=%s)", self._call_id, summary.reason)
-        return "handed_off"
+    # --- Saying lines ---------------------------------------------------------------------
 
-    # --- Cleanup --------------------------------------------------------------------------
+    def _expect(self, text: str) -> None:
+        """Listen for `text` in the agent's transcript, from now on."""
+        self._line = _words(text)
+        self._line_heard = False
+
+    async def _say(self, text: str) -> bool:
+        """Have the agent say `text`, cutting off whatever it is saying; False if it cannot."""
+        try:
+            await self._session.say(text)
+        except Exception as exc:
+            logger.error("Call %s: a line could not be said: %s", self._call_id, type(exc).__name__)
+            return False
+        return True
+
+    async def _speak(self, text: str) -> None:
+        """Say `text` and wait until it is heard back, the session ends, or
+        `LINE_TIMEOUT_SECONDS` pass."""
+        if self._line != _words(text):
+            self._expect(text)
+        if not await self._say(text):
+            return
+        async with anyio.create_task_group() as task_group:
+            task_group.start_soon(self._stop_waiting_after, task_group.cancel_scope)
+            await self._wait_until(lambda: self._line_heard or self._session_over)
+            task_group.cancel_scope.cancel()
+
+    async def _stop_waiting_after(self, scope: anyio.CancelScope) -> None:
+        await self._clock.sleep(LINE_TIMEOUT_SECONDS)
+        logger.warning("Call %s: a line was not heard back in time", self._call_id)
+        scope.cancel()
+
+    # --- Waiting and cleanup --------------------------------------------------------------
+
+    def _notify(self) -> None:
+        """Wake every `_wait_until` to check its condition again."""
+        changed, self._changed = self._changed, anyio.Event()
+        changed.set()
+
+    async def _wait_until(self, condition: Callable[[], bool]) -> None:
+        while not condition():
+            await self._changed.wait()
 
     async def _close_session(self) -> None:
         # Shielded, so a cancelled call still closes its session, and bounded in time.

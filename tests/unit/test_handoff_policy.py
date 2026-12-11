@@ -2,17 +2,23 @@
 
 import pytest
 
+from receptionist.errors import PatientNotFound, RuleViolation, SlotUnavailable
 from receptionist.handoff_policy import (
     RELAYED_OUTCOMES,
     CallState,
     counts_as_failure,
     handoff_deadline,
     should_force_handoff,
+    time_limit_margin,
 )
 
 
 def state(**changes: object) -> CallState:
-    fields: dict[str, object] = {"elapsed_seconds": 30.0, "max_call_seconds": 300}
+    fields: dict[str, object] = {
+        "elapsed_seconds": 30.0,
+        "max_call_seconds": 300,
+        "handoff_ring_seconds": 20,
+    }
     fields.update(changes)
     return CallState(**fields)  # type: ignore[arg-type]
 
@@ -41,9 +47,21 @@ def test_session_error_hands_off() -> None:
     assert should_force_handoff(state(session_error=True)) == "service_error"
 
 
-def test_time_limit_hands_off_twenty_seconds_before_the_cap() -> None:
-    assert should_force_handoff(state(elapsed_seconds=279.9)) is None
-    assert should_force_handoff(state(elapsed_seconds=280.0)) == "time_limit"
+def test_time_limit_hands_off_a_ring_and_fifteen_seconds_before_the_cap() -> None:
+    assert should_force_handoff(state(elapsed_seconds=264.9)) is None
+    assert should_force_handoff(state(elapsed_seconds=265.0)) == "time_limit"
+
+
+def test_a_longer_ring_hands_off_earlier() -> None:
+    assert should_force_handoff(state(elapsed_seconds=244.9, handoff_ring_seconds=40)) is None
+    assert should_force_handoff(state(elapsed_seconds=245, handoff_ring_seconds=40)) == (
+        "time_limit"
+    )
+
+
+def test_the_margin_leaves_room_for_the_ring_and_two_short_lines() -> None:
+    assert time_limit_margin(20) == 35
+    assert time_limit_margin(45) == 60
 
 
 def test_service_error_outranks_the_other_reasons() -> None:
@@ -58,9 +76,9 @@ def test_repeated_failure_outranks_the_time_limit() -> None:
     assert should_force_handoff(late) == "repeated_failure"
 
 
-@pytest.mark.parametrize(("max_call_seconds", "deadline"), [(300, 280), (60, 40), (15, 0)])
+@pytest.mark.parametrize(("max_call_seconds", "deadline"), [(300, 265), (60, 25), (30, 0)])
 def test_handoff_deadline_never_goes_below_zero(max_call_seconds: int, deadline: int) -> None:
-    assert handoff_deadline(max_call_seconds) == deadline
+    assert handoff_deadline(max_call_seconds, handoff_ring_seconds=20) == deadline
 
 
 @pytest.mark.parametrize("kind", sorted(RELAYED_OUTCOMES))
@@ -85,4 +103,7 @@ def test_other_errors_count_as_failures(kind: str) -> None:
 
 
 def test_relayed_outcomes_are_exactly_the_three_business_answers() -> None:
-    assert frozenset({"SlotUnavailable", "RuleViolation", "PatientNotFound"}) == RELAYED_OUTCOMES
+    # Named after the error classes, as tool replies name their error kind.
+    relayed = (SlotUnavailable, RuleViolation, PatientNotFound)
+
+    assert frozenset(error.__name__ for error in relayed) == RELAYED_OUTCOMES
