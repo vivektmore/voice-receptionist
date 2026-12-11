@@ -6,19 +6,25 @@ license = "MIT"
 license-files = ["LICENSE"]
 requires-python = ">=3.12,<3.13"
 dependencies = [
+    "alembic>=1.14",
     "fastapi>=0.115",
+    "psycopg[binary]>=3.2",
     "pydantic-settings>=2.7",
+    "sqlalchemy>=2.1",
+    "tzdata>=2024.2",
     "uvicorn[standard]>=0.34",
 ]
 
 [dependency-groups]
 dev = [
+    "faker>=33",
     "httpx2>=2.18.1",
     "mypy>=1.14",
     "pre-commit>=4.0",
     "pytest>=8.3",
     "pytest-cov>=6.0",
     "ruff>=0.9",
+    "testcontainers[postgres]>=4.9",
 ]
 
 [build-system]
@@ -53,6 +59,7 @@ warn_required_dynamic_aliases = true
 testpaths = ["tests"]
 addopts = ["--strict-markers", "--strict-config"]
 filterwarnings = ["error"]
+markers = ["integration: needs Docker; runs against a Testcontainers Postgres"]
 
 [tool.coverage.run]
 branch = true
