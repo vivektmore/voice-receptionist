@@ -1,0 +1,121 @@
+"""Inputs and outputs of the clinic tools, validated at the boundary.
+
+Outputs carry only what the agent needs: ids to refer back to, clinic-local times and a
+short English summary it can read to the caller.
+"""
+
+import re
+from datetime import date
+from typing import Annotated, Literal
+
+from pydantic import AfterValidator, AwareDatetime, BaseModel, ConfigDict, StringConstraints
+
+from receptionist.db import AppointmentStatus, AppointmentTypeCode
+
+_US_PHONE = re.compile(r"^(?:\+?1)?(\d{3})(\d{3})(\d{4})$")
+_PHONE_PUNCTUATION = re.compile(r"[\s().-]")
+
+
+def normalize_phone(raw: str) -> str:
+    """A US phone number in the stored form `+1-xxx-xxx-xxxx`; raises ValueError otherwise."""
+    match = _US_PHONE.match(_PHONE_PUNCTUATION.sub("", raw))
+    if match is None:
+        raise ValueError("expected a US phone number with area code")
+    return "+1-" + "-".join(match.groups())
+
+
+def normalize_name(raw: str) -> str:
+    """Collapse runs of whitespace, so names compare and store the same way."""
+    return " ".join(raw.split())
+
+
+FullName = Annotated[
+    str, StringConstraints(min_length=1, max_length=200), AfterValidator(normalize_name)
+]
+Phone = Annotated[str, StringConstraints(max_length=32), AfterValidator(normalize_phone)]
+IdempotencyKey = Annotated[str, StringConstraints(min_length=1, max_length=200)]
+ConfirmToken = Annotated[str, StringConstraints(max_length=200)]
+
+
+class _Model(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+
+class AvailabilityRequest(_Model):
+    type_code: AppointmentTypeCode
+    day: date
+    provider_name: Annotated[str, StringConstraints(max_length=100)] | None = None
+
+
+class FindPatientRequest(_Model):
+    full_name: FullName
+    date_of_birth: date
+    phone: Phone | None = None
+
+
+class RegisterPatientRequest(_Model):
+    full_name: FullName
+    date_of_birth: date
+    phone: Phone
+    idempotency_key: IdempotencyKey
+
+
+class BookRequest(_Model):
+    patient_id: int
+    type_code: AppointmentTypeCode
+    starts_at: AwareDatetime
+    provider_id: int | None = None
+    idempotency_key: IdempotencyKey
+
+
+class MoveRequest(_Model):
+    appointment_id: int
+    new_starts_at: AwareDatetime
+    confirm_token: ConfirmToken | None = None
+    idempotency_key: IdempotencyKey
+
+
+class CancelRequest(_Model):
+    appointment_id: int
+    confirm_token: ConfirmToken | None = None
+    idempotency_key: IdempotencyKey
+
+
+class SlotOut(_Model):
+    starts_at: AwareDatetime
+    ends_at: AwareDatetime
+    provider_id: int
+    provider_name: str
+    summary: str
+
+
+class AppointmentOut(_Model):
+    appointment_id: int
+    type_code: AppointmentTypeCode
+    starts_at: AwareDatetime
+    ends_at: AwareDatetime
+    provider_name: str
+    status: AppointmentStatus
+    summary: str
+
+
+class PatientMatch(_Model):
+    """`patient_id` and `upcoming` are set only when exactly one patient matches."""
+
+    status: Literal["found", "not_found", "ambiguous"]
+    patient_id: int | None = None
+    upcoming: list[AppointmentOut] = []
+
+
+class PatientOut(_Model):
+    patient_id: int
+    full_name: str
+    phone: str
+
+
+class Preview(_Model):
+    """A change waiting for the caller's yes: read `summary` back, then call again with the
+    token (valid for five minutes, in this call only)."""
+
+    confirm_token: str
+    summary: str

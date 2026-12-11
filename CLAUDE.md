@@ -20,3 +20,5 @@ Swanvik Dental Studio is a fictional dental clinic used as the reference busines
 
 - Clinic hours, accepted insurance plans and holidays live in `src/receptionist/clinic.yaml`; the agent states only these.
 - Booking rules are pure functions in `src/receptionist/scheduling.py` (no I/O); callers load bookings from the database and pass them in. All datetimes are timezone-aware, judged in `America/New_York`.
+- Clinic tools live in `src/receptionist/tools.py` with the shape `(session, settings, call_id, req)`; run each call through `tools.run_tool` so a failed call still commits its one `audit_log` row. Move and cancel return a preview with a confirm token first and act only when called again with that token.
+- Tool errors are the `DomainError` subclasses in `src/receptionist/errors.py`; their `message` is safe to show the agent.
