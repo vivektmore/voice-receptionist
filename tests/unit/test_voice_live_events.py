@@ -314,6 +314,24 @@ def test_cancelling_when_no_response_is_running_is_not_an_error(
     assert parser.feed(event, now=1.0) == []
 
 
+def test_asking_for_a_response_while_one_is_running_is_not_an_error(
+    parser: ServerEventParser,
+) -> None:
+    # A narrow race (our cancel crossing the service's own `response.created`) can make
+    # the service reject our request for a response. The running response still talks, so
+    # this must not end the call as a service error.
+    event = {
+        "type": "error",
+        "error": {
+            "type": "invalid_request_error",
+            "code": "conversation_already_has_active_response",
+            "message": "Conversation already has an active response in progress.",
+        },
+    }
+
+    assert parser.feed(event, now=1.0) == []
+
+
 @pytest.mark.parametrize(
     "event",
     [

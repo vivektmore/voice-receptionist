@@ -584,7 +584,11 @@ class CallOrchestrator:
         ring = self._settings.handoff_ring_seconds
         await self._clock.sleep(handoff_deadline(limit, ring) - self._elapsed())
         self._out_of_time = True
-        self._check_policy()
+        # Decided here, not by asking the policy again: a timer can wake a moment early, and
+        # the policy would then read the elapsed time as just short of the deadline.
+        if self._handoff_reason is None:
+            self._urgency = "routine"
+            self._decide_handoff("time_limit", say_transfer_line=True)
         self._notify()
         await self._clock.sleep(limit - self._elapsed())
         deadline.cancel()

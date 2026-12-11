@@ -50,6 +50,10 @@ CLOSE_TIMEOUT_SECONDS = 2.0
 TRANSFER_TOOL = "transfer_to_front_desk"
 # The service's answer to a `response.cancel` that found nothing running: harmless.
 CANCEL_NOT_ACTIVE = "response_cancel_not_active"
+# The service's answer to a request for a response while one is running (a race with its
+# own turn detection): harmless too, because the running response still talks.
+RESPONSE_ALREADY_ACTIVE = "conversation_already_has_active_response"
+BENIGN_ERRORS = frozenset({CANCEL_NOT_ACTIVE, RESPONSE_ALREADY_ACTIVE})
 
 
 # --- Events the session yields ------------------------------------------------------------
@@ -304,8 +308,8 @@ class ServerEventParser:
                 return _response_done(event.get("response") or {})
             case "error":
                 error = event.get("error") or {}
-                if error.get("code") == CANCEL_NOT_ACTIVE:
-                    logger.debug("Voice Live had no response to cancel")
+                if error.get("code") in BENIGN_ERRORS:
+                    logger.debug("Voice Live ignored a request: %s", error.get("code"))
                     return []
                 return [SessionError(str(error.get("message") or "Unknown Voice Live error."))]
             case _:

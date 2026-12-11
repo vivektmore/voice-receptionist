@@ -481,6 +481,33 @@ async def test_call_hands_off_before_the_time_limit(settings: Settings) -> None:
     assert session.closed
 
 
+class EarlyWakeClock(FakeClock):
+    """A clock whose sleeps may end a moment early, as real timers can."""
+
+    async def sleep(self, seconds: float) -> None:
+        await super().sleep(seconds - 0.001)
+
+
+async def test_the_time_limit_handoff_starts_even_if_the_clock_wakes_early(
+    settings: Settings,
+) -> None:
+    clock = EarlyWakeClock()
+    session = Script([], hang=True)
+    desk = FrontDesk(session)
+    call_ = Timed(make(session, settings, clock=clock), desk)
+
+    with anyio.fail_after(WAIT):
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(call_)
+            await clock.advance(264.999)  # the watcher wakes just before the deadline
+            assert session.said == [TRANSFER_LINE]
+            await clock.advance(10)
+
+    [summary] = desk.summaries
+    assert summary.reason == "time_limit"
+    assert call_.records[0].outcome == "handed_off"
+
+
 async def test_call_hard_stops_at_max_call_seconds(settings: Settings) -> None:
     clock = FakeClock()
     session = Script([AudioOut(b"\x01\x00")], hang=True)
