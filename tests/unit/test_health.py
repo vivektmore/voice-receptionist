@@ -23,3 +23,11 @@ def test_build_app_loads_settings_from_environment(full_env: pytest.MonkeyPatch)
 def test_build_app_exits_when_settings_missing(clean_env: pytest.MonkeyPatch) -> None:
     with pytest.raises(SystemExit):
         build_app()
+
+
+def test_app_starts_and_stops_with_its_own_engine(settings: Settings) -> None:
+    # Entering the client runs the lifespan: the MCP session manager starts and stops.
+    with TestClient(create_app(settings)) as client:
+        response = client.get("/health")
+
+    assert response.status_code == 200

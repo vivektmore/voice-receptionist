@@ -1,0 +1,346 @@
+"""The clinic tools as an MCP server (stdio and streamable HTTP) and as Voice Live functions.
+
+One table, `TOOLS`, names each tool, its description for the model and its request model;
+the MCP tool list and `tool_specs()` (the function definitions the voice agent registers)
+are both built from it, so the two cannot drift apart.
+
+Every call goes through `invoke_tool`, which validates the arguments with the request model
+and runs the tool through `tools.run_tool`, so each call leaves one audit row, also when its
+arguments are invalid. Domain errors come back as tool errors carrying their short, safe
+message; anything unexpected comes back as a generic message and is logged by type and
+stack only, never with its message, which could hold personal data.
+
+MCP calls pass `call_id=None`: the MCP endpoint is for the clinic owner, behind the access
+key (`Authorization: Bearer <ACCESS_KEY>`), not part of a phone or browser call. The HTTP
+transport is stateless and answers in JSON, so any replica can serve any request.
+"""
+
+import hmac
+import importlib.metadata
+import json
+import logging
+import traceback
+from collections.abc import Callable
+from dataclasses import dataclass
+from typing import Any, Literal, TypedDict
+
+import anyio
+from mcp.server import Server
+from mcp.server.context import ServerRequestContext
+from mcp.server.stdio import stdio_server
+from mcp.server.streamable_http_manager import StreamableHTTPASGIApp, StreamableHTTPSessionManager
+from mcp_types import (
+    CallToolRequestParams,
+    CallToolResult,
+    ListToolsResult,
+    PaginatedRequestParams,
+    TextContent,
+    Tool,
+)
+from pydantic import BaseModel, SecretStr, ValidationError
+from sqlalchemy import Engine
+from sqlalchemy.orm import Session
+from starlette.datastructures import Headers
+from starlette.responses import JSONResponse
+from starlette.types import ASGIApp, Receive, Scope, Send
+
+from receptionist import tools
+from receptionist.config import Settings, load_settings
+from receptionist.db import make_engine
+from receptionist.errors import DomainError, InvalidArguments
+from receptionist.models import (
+    AvailabilityRequest,
+    BookRequest,
+    CancelRequest,
+    FindPatientRequest,
+    MoveRequest,
+    RegisterPatientRequest,
+    SlotOut,
+)
+
+logger = logging.getLogger(__name__)
+
+SERVER_NAME = "swanvik-dental-receptionist"
+GENERIC_ERROR = "Something went wrong; please try again."
+
+_IDENTIFIED_FIRST = (
+    "The caller must be identified first: ask for their full name and date of birth and call "
+    "find_patient (or register_patient for a new patient), then pass the patient_id and "
+    "identity_token it returned. "
+)
+_CONFIRM_STEP = (
+    "This takes two calls. First call it without confirm_token: nothing changes, and you get "
+    "a confirm_token and a summary. Read the summary to the caller and ask them to confirm. "
+    "Only after they say yes, call it again with the same arguments plus that confirm_token "
+    "(valid for five minutes). If they say no, do not call it again. "
+)
+_RETRY_KEY = (
+    "idempotency_key: a fresh unique string for each new request; reuse it only to retry the "
+    "same request."
+)
+
+type ToolResult = BaseModel | list[SlotOut]
+
+
+@dataclass(frozen=True)
+class ClinicTool:
+    """One clinic tool: its name and description for the model, and how to run it."""
+
+    name: str
+    description: str
+    request: type[BaseModel]
+    run: Callable[[Session, Settings, int | None, Any], ToolResult]
+
+    @property
+    def parameters(self) -> dict[str, Any]:
+        """The request model's JSON Schema (plain: the request models nest no models)."""
+        return self.request.model_json_schema()
+
+
+TOOLS: tuple[ClinicTool, ...] = (
+    ClinicTool(
+        name="check_availability",
+        description=(
+            "Find free appointment times. Use it whenever the caller wants to book or move a "
+            "visit, before offering any time. type_code: cleaning (with a hygienist), checkup "
+            "or emergency_exam (with a dentist). day: the date wanted, YYYY-MM-DD, clinic "
+            "time (America/New_York). provider_name: only if the caller asks for someone. "
+            "Returns up to five slots, nearest first; if that day has none, slots on the next "
+            "open days. Offer the slots' summaries and pass the chosen slot's starts_at "
+            "unchanged to book_appointment or move_appointment."
+        ),
+        request=AvailabilityRequest,
+        run=tools.check_availability,
+    ),
+    ClinicTool(
+        name="find_patient",
+        description=(
+            "Identify a caller who is an existing patient. Call it before any booking, move "
+            "or cancellation, with the full name and date of birth (YYYY-MM-DD) the caller "
+            "gives you; never identify a caller from their phone number alone. status found: "
+            "returns patient_id, identity_token (valid for ten minutes) and their upcoming "
+            "appointments; keep patient_id and identity_token for book_appointment, "
+            "move_appointment and cancel_appointment. status ambiguous: ask for the phone "
+            "number on file and call again with phone. status not_found: check the spelling "
+            "and birth date with the caller, or offer register_patient."
+        ),
+        request=FindPatientRequest,
+        run=tools.find_patient,
+    ),
+    ClinicTool(
+        name="register_patient",
+        description=(
+            "Register a new patient, after find_patient found no match. Needs the caller's "
+            "full name, date of birth (YYYY-MM-DD) and a US phone number with area code. If "
+            "the name and birth date are already on file it returns that patient instead "
+            "(created false). Returns patient_id and identity_token for book_appointment. "
+            + _RETRY_KEY
+        ),
+        request=RegisterPatientRequest,
+        run=tools.register_patient,
+    ),
+    ClinicTool(
+        name="book_appointment",
+        description=(
+            "Book a visit for an identified patient, at a time check_availability offered. "
+            + _IDENTIFIED_FIRST
+            + "starts_at: the slot's starts_at, unchanged. provider_id: only to keep the "
+            "provider of the slot the caller chose. Read the returned summary to the caller. "
+            + _RETRY_KEY
+        ),
+        request=BookRequest,
+        run=tools.book_appointment,
+    ),
+    ClinicTool(
+        name="move_appointment",
+        description=(
+            "Move one of the identified patient's booked appointments to a new time that "
+            "check_availability offered. "
+            + _IDENTIFIED_FIRST
+            + "appointment_id: from find_patient's upcoming appointments. "
+            + _CONFIRM_STEP
+            + _RETRY_KEY
+        ),
+        request=MoveRequest,
+        run=tools.move_appointment,
+    ),
+    ClinicTool(
+        name="cancel_appointment",
+        description=(
+            "Cancel one of the identified patient's booked appointments. "
+            + _IDENTIFIED_FIRST
+            + "appointment_id: from find_patient's upcoming appointments. "
+            + _CONFIRM_STEP
+            + _RETRY_KEY
+        ),
+        request=CancelRequest,
+        run=tools.cancel_appointment,
+    ),
+)
+_BY_NAME = {tool.name: tool for tool in TOOLS}
+
+
+class FunctionSpec(TypedDict):
+    """A function definition in the Realtime / Voice Live session shape."""
+
+    type: Literal["function"]
+    name: str
+    description: str
+    parameters: dict[str, Any]
+
+
+@dataclass(frozen=True)
+class ToolReply:
+    """A tool call's JSON reply for the model; `is_error` marks a refused or failed call."""
+
+    payload: dict[str, Any]
+    is_error: bool = False
+
+
+def tool_specs() -> list[FunctionSpec]:
+    """The clinic tools as Voice Live function definitions."""
+    return [
+        {
+            "type": "function",
+            "name": tool.name,
+            "description": tool.description,
+            "parameters": tool.parameters,
+        }
+        for tool in TOOLS
+    ]
+
+
+def list_tools() -> list[Tool]:
+    """The clinic tools as MCP tool definitions."""
+    return [
+        Tool(name=tool.name, description=tool.description, input_schema=tool.parameters)
+        for tool in TOOLS
+    ]
+
+
+def invoke_tool(
+    engine: Engine,
+    settings: Settings,
+    call_id: int | None,
+    name: str,
+    arguments: dict[str, Any],
+) -> ToolReply:
+    """Validate the arguments and run the tool as one unit of work; never raises."""
+    tool = _BY_NAME.get(name)
+    if tool is None:
+        return _error(f"Unknown tool: {name}")
+
+    def call(session: Session) -> ToolResult:
+        # Validation runs inside the unit of work so that a refused call is audited too.
+        try:
+            request = tool.request.model_validate(arguments)
+        except ValidationError as exc:
+            fields = sorted({str(error["loc"][0]) for error in exc.errors() if error["loc"]})
+            tools.reject_arguments(session, call_id, name, fields)
+            raise InvalidArguments(f"Invalid arguments for {name}: {_describe(exc)}") from None
+        return tool.run(session, settings, call_id, request)
+
+    try:
+        result = tools.run_tool(engine, call)
+    except DomainError as exc:
+        return _error(exc.message)
+    except Exception as exc:
+        stack = "".join(traceback.format_tb(exc.__traceback__))
+        logger.error("Tool %s failed: %s\n%s", name, type(exc).__name__, stack)
+        return _error(GENERIC_ERROR)
+    return ToolReply(_dump(result))
+
+
+def create_mcp_server(engine: Engine, settings: Settings) -> Server[Any]:
+    """An MCP server exposing the clinic tools; calls run with `call_id=None`."""
+
+    async def on_list_tools(
+        ctx: ServerRequestContext[Any], params: PaginatedRequestParams | None
+    ) -> ListToolsResult:
+        return ListToolsResult(tools=list_tools())
+
+    async def on_call_tool(
+        ctx: ServerRequestContext[Any], params: CallToolRequestParams
+    ) -> CallToolResult:
+        # The tools use the database synchronously, so they run off the event loop.
+        reply = await anyio.to_thread.run_sync(
+            invoke_tool, engine, settings, None, params.name, params.arguments or {}
+        )
+        return CallToolResult(
+            content=[TextContent(text=json.dumps(reply.payload))],
+            structured_content=reply.payload,
+            is_error=reply.is_error,
+        )
+
+    return Server(
+        SERVER_NAME,
+        version=importlib.metadata.version("receptionist"),
+        instructions="Front-desk tools for Swanvik Dental Studio, a fictional dental clinic.",
+        on_list_tools=on_list_tools,
+        on_call_tool=on_call_tool,
+    )
+
+
+def http_app(
+    server: Server[Any], access_key: SecretStr
+) -> tuple[ASGIApp, StreamableHTTPSessionManager]:
+    """The streamable HTTP endpoint behind the access key, and its session manager, whose
+    `run()` must wrap the hosting app's lifespan."""
+    sessions = StreamableHTTPSessionManager(app=server, json_response=True, stateless=True)
+    return RequireAccessKey(StreamableHTTPASGIApp(sessions), access_key), sessions
+
+
+class RequireAccessKey:
+    """ASGI guard: pass a request on only with `Authorization: Bearer <access key>`."""
+
+    def __init__(self, app: ASGIApp, access_key: SecretStr) -> None:
+        self._app = app
+        self._key = access_key
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if self._authorized(Headers(scope=scope).get("authorization", "")):
+            await self._app(scope, receive, send)
+            return
+        response = JSONResponse(
+            {"error": "unauthorized"}, status_code=401, headers={"WWW-Authenticate": "Bearer"}
+        )
+        await response(scope, receive, send)
+
+    def _authorized(self, header: str) -> bool:
+        scheme, _, token = header.partition(" ")
+        expected = self._key.get_secret_value().encode()
+        return scheme.lower() == "bearer" and hmac.compare_digest(token.encode(), expected)
+
+
+def main() -> None:
+    """Serve the clinic tools over stdio: `uv run python -m receptionist.mcp_server`."""
+    settings = load_settings()
+    anyio.run(_serve_stdio, create_mcp_server(make_engine(settings), settings))
+
+
+async def _serve_stdio(server: Server[Any]) -> None:
+    async with stdio_server() as (read_stream, write_stream):
+        await server.run(read_stream, write_stream, server.create_initialization_options())
+
+
+def _describe(exc: ValidationError) -> str:
+    """The fields at fault and what is wrong with each, without echoing the values given."""
+    problems = (
+        f"{'.'.join(str(part) for part in error['loc']) or 'arguments'}: {error['msg']}"
+        for error in exc.errors(include_url=False, include_input=False)
+    )
+    return "; ".join(problems)
+
+
+def _dump(result: ToolResult) -> dict[str, Any]:
+    if isinstance(result, list):
+        return {"slots": [slot.model_dump(mode="json") for slot in result]}
+    return result.model_dump(mode="json")
+
+
+def _error(message: str) -> ToolReply:
+    return ToolReply({"error": message}, is_error=True)
+
+
+if __name__ == "__main__":  # pragma: no cover
+    main()

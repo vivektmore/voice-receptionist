@@ -62,3 +62,8 @@ class InvalidConfirmToken(DomainError):
 class IdempotencyConflict(DomainError):
     def __init__(self) -> None:
         super().__init__("That request key was already used for a different booking.")
+
+
+class InvalidArguments(DomainError):
+    """A tool call whose arguments do not fit its schema; `message` names the fields at fault
+    and never repeats the values given."""

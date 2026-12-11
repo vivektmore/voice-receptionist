@@ -200,6 +200,12 @@ def cancel_appointment(
     )
 
 
+def reject_arguments(session: Session, call_id: int | None, tool: str, fields: list[str]) -> None:
+    """Write the audit row for a call whose arguments failed validation, so that every call
+    has one. Records the names of the fields at fault, never their values."""
+    _audit(session, call_id, tool, {"invalid_fields": fields}, "error:InvalidArguments")
+
+
 def audited[T](
     session: Session,
     call_id: int | None,
