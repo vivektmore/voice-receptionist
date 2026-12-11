@@ -10,6 +10,7 @@ dependencies = [
     "fastapi>=0.115",
     "psycopg[binary]>=3.2",
     "pydantic-settings>=2.7",
+    "pyyaml>=6.0.4",
     "sqlalchemy>=2.1",
     "tzdata>=2024.2",
     "uvicorn[standard]>=0.34",
@@ -25,6 +26,7 @@ dev = [
     "pytest-cov>=6.0",
     "ruff>=0.9",
     "testcontainers[postgres]>=4.9",
+    "types-pyyaml>=6.0.12.20261206",
 ]
 
 [build-system]

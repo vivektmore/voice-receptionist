@@ -18,6 +18,7 @@ from receptionist.db import (
     Provider,
     session_scope,
 )
+from receptionist.scheduling import APPOINTMENT_TYPES
 
 TABLES = {"providers", "appointment_types", "patients", "appointments", "calls", "audit_log"}
 START = datetime(2027, 1, 5, 14, 0, tzinfo=UTC)
@@ -61,6 +62,15 @@ def test_appointment_types_seeded_by_migration(engine: Engine) -> None:
         ("cleaning", 60, "hygienist"),
         ("emergency_exam", 30, "dentist"),
     ]
+
+
+def test_scheduling_rules_match_appointment_types_table(engine: Engine) -> None:
+    with session_scope(engine) as session:
+        rows = session.scalars(select(AppointmentType)).all()
+
+    assert {row.code: (timedelta(minutes=row.minutes), row.provider_role) for row in rows} == {
+        code: (rule.length, rule.provider_role) for code, rule in APPOINTMENT_TYPES.items()
+    }
 
 
 def test_orm_models_match_migrated_schema(engine: Engine) -> None:

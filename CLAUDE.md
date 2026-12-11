@@ -15,3 +15,8 @@ Swanvik Dental Studio is a fictional dental clinic used as the reference busines
 - Seed synthetic data: `uv run python scripts/seed.py` (replaces providers, patients and appointments)
 - Both read `DATABASE_URL` from the environment; to take it from `.env`, add `--env-file .env` after `uv run`
 - Integration tests need Docker (Testcontainers Postgres); skip them with `uv run pytest -m "not integration"`
+
+## Conventions
+
+- Clinic hours, accepted insurance plans and holidays live in `src/receptionist/clinic.yaml`; the agent states only these.
+- Booking rules are pure functions in `src/receptionist/scheduling.py` (no I/O); callers load bookings from the database and pass them in. All datetimes are timezone-aware, judged in `America/New_York`.

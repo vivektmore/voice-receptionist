@@ -10,6 +10,7 @@ from zoneinfo import ZoneInfo
 import pytest
 from sqlalchemy import Engine, func, select
 
+from receptionist.clinic import HOLIDAYS
 from receptionist.db import Appointment, AppointmentType, Patient, Provider, session_scope
 
 SEED_SCRIPT = Path(__file__).resolve().parents[2] / "scripts" / "seed.py"
@@ -116,6 +117,23 @@ def test_seeded_appointments_match_their_type_and_never_overlap(seeded: Engine) 
         assert all(
             prev_end <= next_start for (_, prev_end), (next_start, _) in itertools.pairwise(ordered)
         )
+
+
+def test_seed_keeps_emergency_slots_and_holidays_free(seeded: Engine) -> None:
+    with session_scope(seeded) as session:
+        first_dentist = session.scalar(
+            select(func.min(Provider.id)).where(Provider.role == "dentist")
+        )
+        appointments = session.scalars(select(Appointment)).all()
+
+    for appointment in appointments:
+        start = appointment.starts_at.astimezone(CLINIC_TZ)
+        end = appointment.ends_at.astimezone(CLINIC_TZ)
+        assert start.date() not in HOLIDAYS
+        if appointment.provider_id == first_dentist:
+            for held in (time(8), time(13)):
+                held_start = datetime.combine(start.date(), held, CLINIC_TZ)
+                assert end <= held_start or held_start + timedelta(minutes=30) <= start
 
 
 def test_seed_twice_leaves_the_same_data(seeded: Engine, seed_module: ModuleType) -> None:
