@@ -13,7 +13,9 @@ another patient's appointment as not found. Caller ID never stands in for it.
 Audit: each call writes exactly one `audit_log` row. The operation runs in a savepoint, so
 when it raises a `DomainError` its own writes are undone, the row is still written with
 status `error:<ErrorName>`, and the error is re-raised. Callers must commit despite domain
-errors for that row to persist: `run_tool` does. Audit args hold ids (including the patient
+errors for that row to persist: `run_tool` does. Any other exception rolls back the whole unit
+of work, its row included; the caller then writes one `error:Internal` row with
+`record_failure`. Audit args hold ids (including the patient
 matched or registered and the appointment booked), times and request keys, never names,
 birth dates, phone numbers, identity tokens or confirm tokens.
 
@@ -198,6 +200,23 @@ def cancel_appointment(
         args,
         lambda: changes.cancel(session, settings, call_id, req, _at(now)),
     )
+
+
+# The width of `audit_log.tool`; an unknown tool's name is cut to fit.
+_TOOL_COLUMN = 64
+
+
+def reject_unknown_tool(session: Session, call_id: int | None, tool: str) -> None:
+    """Write the audit row for a call to a tool that does not exist. Records only the name
+    asked for (cut to fit), never the arguments given."""
+    _audit(session, call_id, tool[:_TOOL_COLUMN], {}, "error:UnknownTool")
+
+
+def record_failure(engine: Engine, call_id: int | None, tool: str) -> None:
+    """Write the audit row for a call that failed unexpectedly, in a unit of work of its own,
+    after the call's own unit of work (and its row) rolled back. Records no arguments."""
+    with session_scope(engine) as session:
+        _audit(session, call_id, tool[:_TOOL_COLUMN], {}, "error:Internal")
 
 
 def reject_arguments(session: Session, call_id: int | None, tool: str, fields: list[str]) -> None:

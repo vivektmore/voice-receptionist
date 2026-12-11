@@ -5,10 +5,12 @@ the MCP tool list and `tool_specs()` (the function definitions the voice agent r
 are both built from it, so the two cannot drift apart.
 
 Every call goes through `invoke_tool`, which validates the arguments with the request model
-and runs the tool through `tools.run_tool`, so each call leaves one audit row, also when its
-arguments are invalid. Domain errors come back as tool errors carrying their short, safe
-message; anything unexpected comes back as a generic message and is logged by type and
-stack only, never with its message, which could hold personal data.
+and runs the tool through `tools.run_tool`, so each call leaves one audit row, also when the
+tool is unknown or its arguments are invalid. Domain errors come back as tool errors carrying
+their short, safe message. Anything unexpected rolls back the call's unit of work and comes
+back as a generic message; the call is then audited as `error:Internal` in a unit of work of
+its own (best effort: if that fails too, it is only logged), and failures are logged by type
+and stack only, never with their message, which could hold personal data.
 
 MCP calls pass `call_id=None`: the MCP endpoint is for the clinic owner, behind the access
 key (`Authorization: Bearer <ACCESS_KEY>`), not part of a phone or browser call. The HTTP
@@ -47,7 +49,7 @@ from starlette.types import ASGIApp, Receive, Scope, Send
 from receptionist import tools
 from receptionist.config import Settings, load_settings
 from receptionist.db import make_engine
-from receptionist.errors import DomainError, InvalidArguments
+from receptionist.errors import DomainError, InvalidArguments, UnknownTool
 from receptionist.models import (
     AvailabilityRequest,
     BookRequest,
@@ -227,10 +229,11 @@ def invoke_tool(
 ) -> ToolReply:
     """Validate the arguments and run the tool as one unit of work; never raises."""
     tool = _BY_NAME.get(name)
-    if tool is None:
-        return _error(f"Unknown tool: {name}")
 
-    def call(session: Session) -> ToolResult:
+    def call(session: Session) -> dict[str, Any]:
+        if tool is None:
+            tools.reject_unknown_tool(session, call_id, name)
+            raise UnknownTool(name)
         # Validation runs inside the unit of work so that a refused call is audited too.
         try:
             request = tool.request.model_validate(arguments)
@@ -238,17 +241,30 @@ def invoke_tool(
             fields = sorted({str(error["loc"][0]) for error in exc.errors() if error["loc"]})
             tools.reject_arguments(session, call_id, name, fields)
             raise InvalidArguments(f"Invalid arguments for {name}: {_describe(exc)}") from None
-        return tool.run(session, settings, call_id, request)
+        # The reply is built inside the unit of work too, so a failure there rolls it back.
+        return _dump(tool.run(session, settings, call_id, request))
 
     try:
-        result = tools.run_tool(engine, call)
+        return ToolReply(tools.run_tool(engine, call))
     except DomainError as exc:
         return _error(exc.message)
     except Exception as exc:
+        label = name if tool is not None else "unknown tool"
         stack = "".join(traceback.format_tb(exc.__traceback__))
-        logger.error("Tool %s failed: %s\n%s", name, type(exc).__name__, stack)
+        logger.error("Tool %s failed: %s\n%s", label, type(exc).__name__, stack)
+        _record_failure(engine, call_id, name, label)
         return _error(GENERIC_ERROR)
-    return ToolReply(_dump(result))
+
+
+def _record_failure(engine: Engine, call_id: int | None, name: str, label: str) -> None:
+    """Audit an unexpected failure; if even that fails (say, the database is down), log the
+    exception's type only."""
+    try:
+        tools.record_failure(engine, call_id, name)
+    except Exception as exc:
+        logger.error(
+            "The audit row for a failed %s call was not written: %s", label, type(exc).__name__
+        )
 
 
 def create_mcp_server(engine: Engine, settings: Settings) -> Server[Any]:
@@ -307,15 +323,21 @@ class RequireAccessKey:
         await response(scope, receive, send)
 
     def _authorized(self, header: str) -> bool:
+        expected = self._key.get_secret_value()
+        if not expected.strip():
+            return False  # fail closed: an empty key must never match an empty token
         scheme, _, token = header.partition(" ")
-        expected = self._key.get_secret_value().encode()
-        return scheme.lower() == "bearer" and hmac.compare_digest(token.encode(), expected)
+        return scheme.lower() == "bearer" and hmac.compare_digest(token.encode(), expected.encode())
 
 
 def main() -> None:
     """Serve the clinic tools over stdio: `uv run python -m receptionist.mcp_server`."""
     settings = load_settings()
-    anyio.run(_serve_stdio, create_mcp_server(make_engine(settings), settings))
+    engine = make_engine(settings)
+    try:
+        anyio.run(_serve_stdio, create_mcp_server(engine, settings))
+    finally:
+        engine.dispose()
 
 
 async def _serve_stdio(server: Server[Any]) -> None:

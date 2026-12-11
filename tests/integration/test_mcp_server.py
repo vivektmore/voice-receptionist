@@ -15,9 +15,12 @@ from mcp import Client
 from mcp.client.stdio import StdioServerParameters
 from mcp.client.streamable_http import streamable_http_client
 from mcp_types import CallToolResult
+from pydantic import SecretStr
 from sqlalchemy import Engine, select
+from starlette.responses import PlainTextResponse
+from starlette.types import Receive, Scope, Send
 
-from receptionist import mcp_server, patients
+from receptionist import mcp_server, patients, tools
 from receptionist.config import Settings
 from receptionist.db import Appointment, AuditLog, Patient, Provider, session_scope
 from receptionist.server import create_app
@@ -108,6 +111,11 @@ def audit_statuses(engine: Engine) -> list[tuple[str, str]]:
     with session_scope(engine) as session:
         rows = session.scalars(select(AuditLog).order_by(AuditLog.id))
         return [(row.tool, row.result_status) for row in rows]
+
+
+def audit_args(engine: Engine) -> list[dict[str, Any]]:
+    with session_scope(engine) as session:
+        return list(session.scalars(select(AuditLog.args).order_by(AuditLog.id)))
 
 
 async def test_lists_six_tools(client: Client) -> None:
@@ -203,20 +211,31 @@ async def test_invalid_input_returns_tool_error_not_traceback(
     assert audit_statuses(engine) == [("book_appointment", "error:InvalidArguments")]
 
 
-async def test_unknown_tool_is_a_tool_error(client: Client) -> None:
-    result = await client.call_tool("drop_tables", {})
+async def test_unknown_tool_is_a_tool_error_and_is_audited(client: Client, engine: Engine) -> None:
+    result = await client.call_tool("drop_tables", {"full_name": "Jane Doe"})
+    long_name = await client.call_tool("x" * 100, {})
 
     assert result.is_error
     assert payload(result) == {"error": "Unknown tool: drop_tables"}
+    assert long_name.is_error
+    assert audit_statuses(engine) == [
+        ("drop_tables", "error:UnknownTool"),
+        ("x" * 64, "error:UnknownTool"),  # cut to fit the audit column
+    ]
+    assert audit_args(engine) == [{}, {}]  # the arguments given are not recorded
+
+
+def broken(*args: object) -> None:
+    message = f"lookup failed for {JANE['full_name']}"  # kept off the raising line
+    raise RuntimeError(message)
 
 
 async def test_unexpected_failure_returns_generic_message_and_logs_no_personal_data(
-    client: Client, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    client: Client,
+    engine: Engine,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
-    def broken(*args: object) -> None:
-        message = f"lookup failed for {JANE['full_name']}"  # kept off the raising line
-        raise RuntimeError(message)
-
     monkeypatch.setattr(patients, "find", broken)
 
     result = await client.call_tool("find_patient", JANE)
@@ -224,6 +243,35 @@ async def test_unexpected_failure_returns_generic_message_and_logs_no_personal_d
     assert result.is_error
     assert payload(result) == {"error": "Something went wrong; please try again."}
     assert "find_patient failed: RuntimeError" in caplog.text
+    assert "Jane Doe" not in caplog.text
+    assert audit_statuses(engine) == [("find_patient", "error:Internal")]
+    assert audit_args(engine) == [{}]
+
+
+async def test_failure_to_reply_rolls_back_and_is_audited_as_internal(
+    client: Client, engine: Engine, jane_id: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(mcp_server, "_dump", broken)
+
+    result = await client.call_tool("find_patient", JANE)
+
+    assert result.is_error
+    assert payload(result) == {"error": "Something went wrong; please try again."}
+    # The tool's own "found" row was rolled back with the rest; one row records the failure.
+    assert audit_statuses(engine) == [("find_patient", "error:Internal")]
+
+
+async def test_failure_to_audit_a_failure_still_returns_the_generic_message(
+    client: Client, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    monkeypatch.setattr(patients, "find", broken)
+    monkeypatch.setattr(tools, "record_failure", broken)
+
+    result = await client.call_tool("find_patient", JANE)
+
+    assert result.is_error
+    assert payload(result) == {"error": "Something went wrong; please try again."}
+    assert "audit row for a failed find_patient call was not written: RuntimeError" in (caplog.text)
     assert "Jane Doe" not in caplog.text
 
 
@@ -257,6 +305,39 @@ def test_http_transport_requires_access_key(engine: Engine, settings: Settings) 
         assert response.status_code == 401
         assert response.headers["www-authenticate"] == "Bearer"
     assert http.get("/health").json() == {"status": "ok"}
+
+
+@pytest.mark.parametrize("configured", ["", "   "])
+def test_access_key_guard_fails_closed_on_an_empty_key(configured: str) -> None:
+    async def inner(scope: Scope, receive: Receive, send: Send) -> None:
+        await PlainTextResponse("reached")(scope, receive, send)
+
+    http = TestClient(mcp_server.RequireAccessKey(inner, SecretStr(configured)))
+
+    for headers in ({}, {"Authorization": "Bearer "}, {"Authorization": f"Bearer {configured}"}):
+        assert http.post("/", headers=headers).status_code == 401
+
+
+def test_stdio_main_disposes_its_engine(
+    settings: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    disposed: list[bool] = []
+
+    class FakeEngine:
+        def dispose(self) -> None:
+            disposed.append(True)
+
+    def stopped(*args: object) -> None:
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(mcp_server, "load_settings", lambda: settings)
+    monkeypatch.setattr(mcp_server, "make_engine", lambda _: FakeEngine())
+    monkeypatch.setattr(mcp_server.anyio, "run", stopped)
+
+    with pytest.raises(KeyboardInterrupt):
+        mcp_server.main()
+
+    assert disposed == [True]
 
 
 async def test_http_transport_serves_tools_with_access_key(

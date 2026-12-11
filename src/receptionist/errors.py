@@ -67,3 +67,8 @@ class IdempotencyConflict(DomainError):
 class InvalidArguments(DomainError):
     """A tool call whose arguments do not fit its schema; `message` names the fields at fault
     and never repeats the values given."""
+
+
+class UnknownTool(DomainError):
+    def __init__(self, name: str) -> None:
+        super().__init__(f"Unknown tool: {name}")
