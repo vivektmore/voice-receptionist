@@ -1,3 +1,4 @@
+from decimal import Decimal
 from pathlib import Path
 
 import pytest
@@ -100,3 +101,28 @@ def test_empty_required_variable_counts_as_missing(full_env: pytest.MonkeyPatch)
         load_settings()
 
     assert str(exc_info.value) == "Missing required environment variable: PUBLIC_BASE_URL"
+
+
+def test_voice_live_prices_default_to_zero_and_read_exact_decimals(
+    full_env: pytest.MonkeyPatch,
+) -> None:
+    assert load_settings().voice_live_text_usd_per_1m == Decimal("0")
+
+    full_env.setenv("VOICE_LIVE_AUDIO_INPUT_USD_PER_1M", "11.10")
+    full_env.setenv("VOICE_LIVE_AUDIO_OUTPUT_USD_PER_1M", "22")
+    full_env.setenv("VOICE_LIVE_TEXT_USD_PER_1M", "0.66")
+
+    settings = load_settings()
+
+    assert settings.voice_live_audio_input_usd_per_1m == Decimal("11.10")
+    assert settings.voice_live_audio_output_usd_per_1m == Decimal("22")
+    assert settings.voice_live_text_usd_per_1m == Decimal("0.66")
+
+
+def test_negative_price_is_rejected(full_env: pytest.MonkeyPatch) -> None:
+    full_env.setenv("VOICE_LIVE_TEXT_USD_PER_1M", "-1")
+
+    with pytest.raises(SystemExit) as exc_info:
+        load_settings()
+
+    assert "VOICE_LIVE_TEXT_USD_PER_1M" in str(exc_info.value)

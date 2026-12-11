@@ -4,13 +4,15 @@ One table, `TOOLS`, names each tool, its description for the model and its reque
 the MCP tool list and `tool_specs()` (the function definitions the voice agent registers)
 are both built from it, so the two cannot drift apart.
 
-Every call goes through `invoke_tool`, which validates the arguments with the request model
-and runs the tool through `tools.run_tool`, so each call leaves one audit row, also when the
-tool is unknown or its arguments are invalid. Domain errors come back as tool errors carrying
-their short, safe message. Anything unexpected rolls back the call's unit of work and comes
-back as a generic message; the call is then audited as `error:Internal` in a unit of work of
-its own (best effort: if that fails too, it is only logged), and failures are logged by type
-and stack only, never with their message, which could hold personal data.
+Every call, from the MCP server or from a call's orchestrator (which passes its own call_id),
+goes through `invoke_tool`, which validates the arguments with the request model and runs the
+tool through `tools.run_tool`, so each call leaves one audit row, also when the tool is
+unknown or its arguments are invalid. Domain errors come back as tool errors carrying their
+short, safe message and, as `error_kind`, the error's class name. Anything unexpected rolls
+back the call's unit of work and comes back as a generic message with `error_kind`
+`Internal`; the call is then audited as `error:Internal` in a unit of work of its own (best
+effort: if that fails too, it is only logged), and failures are logged by type and stack
+only, never with their message, which could hold personal data.
 
 MCP calls pass `call_id=None`: the MCP endpoint is for the clinic owner, behind the access
 key (`Authorization: Bearer <ACCESS_KEY>`), not part of a phone or browser call. The HTTP
@@ -64,6 +66,7 @@ logger = logging.getLogger(__name__)
 
 SERVER_NAME = "swanvik-dental-receptionist"
 GENERIC_ERROR = "Something went wrong; please try again."
+INTERNAL_ERROR = "Internal"  # the error kind of an unexpected failure
 
 _IDENTIFIED_FIRST = (
     "The caller must be identified first: ask for their full name and date of birth and call "
@@ -193,10 +196,15 @@ class FunctionSpec(TypedDict):
 
 @dataclass(frozen=True)
 class ToolReply:
-    """A tool call's JSON reply for the model; `is_error` marks a refused or failed call."""
+    """A tool call's JSON reply for the model. `error_kind` names what went wrong in a
+    refused or failed call (the domain error's class name, or `Internal`), None on success."""
 
     payload: dict[str, Any]
-    is_error: bool = False
+    error_kind: str | None = None
+
+    @property
+    def is_error(self) -> bool:
+        return self.error_kind is not None
 
 
 def tool_specs() -> list[FunctionSpec]:
@@ -240,20 +248,22 @@ def invoke_tool(
         except ValidationError as exc:
             fields = sorted({str(error["loc"][0]) for error in exc.errors() if error["loc"]})
             tools.reject_arguments(session, call_id, name, fields)
-            raise InvalidArguments(f"Invalid arguments for {name}: {_describe(exc)}") from None
+            raise InvalidArguments(
+                f"Invalid arguments for {name}: {describe_invalid_arguments(exc)}"
+            ) from None
         # The reply is built inside the unit of work too, so a failure there rolls it back.
         return _dump(tool.run(session, settings, call_id, request))
 
     try:
         return ToolReply(tools.run_tool(engine, call))
     except DomainError as exc:
-        return _error(exc.message)
+        return _error(exc.message, type(exc).__name__)
     except Exception as exc:
         label = name if tool is not None else "unknown tool"
         stack = "".join(traceback.format_tb(exc.__traceback__))
         logger.error("Tool %s failed: %s\n%s", label, type(exc).__name__, stack)
         _record_failure(engine, call_id, name, label)
-        return _error(GENERIC_ERROR)
+        return _error(GENERIC_ERROR, INTERNAL_ERROR)
 
 
 def _record_failure(engine: Engine, call_id: int | None, name: str, label: str) -> None:
@@ -345,7 +355,7 @@ async def _serve_stdio(server: Server[Any]) -> None:
         await server.run(read_stream, write_stream, server.create_initialization_options())
 
 
-def _describe(exc: ValidationError) -> str:
+def describe_invalid_arguments(exc: ValidationError) -> str:
     """The fields at fault and what is wrong with each, without echoing the values given."""
     problems = (
         f"{'.'.join(str(part) for part in error['loc']) or 'arguments'}: {error['msg']}"
@@ -360,8 +370,8 @@ def _dump(result: ToolResult) -> dict[str, Any]:
     return result.model_dump(mode="json")
 
 
-def _error(message: str) -> ToolReply:
-    return ToolReply({"error": message}, is_error=True)
+def _error(message: str, kind: str) -> ToolReply:
+    return ToolReply({"error": message}, error_kind=kind)
 
 
 if __name__ == "__main__":  # pragma: no cover

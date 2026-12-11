@@ -1,5 +1,6 @@
 """Application settings, read from environment variables (and a local .env file)."""
 
+from decimal import Decimal
 from typing import Annotated
 
 from pydantic import Field, SecretStr, ValidationError, field_validator
@@ -25,6 +26,11 @@ class Settings(BaseSettings):
     voice_live_api_key: SecretStr
     voice_live_model: str
     voice_live_voice: str
+    # Voice Live prices in US dollars per million tokens, for each call's cost; 0 until set.
+    # Where the numbers come from: docs/adr/0002-model-and-voice-tier.md.
+    voice_live_audio_input_usd_per_1m: Decimal = Field(default=Decimal("0"), ge=0)
+    voice_live_audio_output_usd_per_1m: Decimal = Field(default=Decimal("0"), ge=0)
+    voice_live_text_usd_per_1m: Decimal = Field(default=Decimal("0"), ge=0)
 
     max_call_seconds: int = Field(default=MAX_CALL_SECONDS_CAP, gt=0, le=MAX_CALL_SECONDS_CAP)
     handoff_ring_seconds: int = Field(default=20, gt=0)
