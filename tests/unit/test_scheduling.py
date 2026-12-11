@@ -11,6 +11,7 @@ from receptionist.scheduling import (
     Slot,
     can_book,
     can_change,
+    check_slot,
     free_slots,
 )
 
@@ -183,6 +184,12 @@ def test_unknown_appointment_type_is_rejected() -> None:
         (NOW, "in_past"),
         (NOW - timedelta(days=1), "in_past"),
         (local(MONDAY, 10) + timedelta(weeks=9), "beyond_horizon"),
+        (local(MONDAY, 16, 45), "outside_hours"),  # off the grid, would end after closing
+        (local(MONDAY, 16, 59), "outside_hours"),
+        (local(MONDAY, 10, 15), "outside_hours"),  # off the grid
+        (local(MONDAY, 10) + timedelta(seconds=1), "outside_hours"),
+        (local(FRIDAY, 13, 45), "outside_hours"),
+        (local(FRIDAY, 13, 30), "ok"),
     ],
 )
 def test_can_book(slot_start: datetime, expected: str) -> None:
@@ -212,3 +219,55 @@ def test_naive_datetimes_are_rejected() -> None:
         can_change(local(MONDAY, 10), naive)
     with pytest.raises(ValueError, match="timezone"):
         free_slots("checkup", MONDAY, [], STAFF, naive)
+
+
+def test_check_slot_accepts_free_slots_only() -> None:
+    assert check_slot("checkup", local(MONDAY, 10), [], STAFF, NOW) == "ok"
+    assert check_slot("cleaning", local(MONDAY, 16), [], STAFF, NOW) == "ok"
+    assert check_slot("checkup", local(MONDAY, 10).astimezone(UTC), [], STAFF, NOW) == "ok"
+
+
+def test_check_slot_rejects_visits_that_end_after_closing() -> None:
+    assert check_slot("cleaning", local(MONDAY, 16, 30), [], STAFF, NOW) == "outside_hours"
+    assert check_slot("cleaning", local(FRIDAY, 13, 30), [], STAFF, NOW) == "outside_hours"
+    assert check_slot("checkup", local(MONDAY, 16, 45), [], STAFF, NOW) == "outside_hours"
+
+
+def test_check_slot_passes_on_can_book_reasons() -> None:
+    assert check_slot("checkup", NOW - timedelta(hours=1), [], STAFF, NOW) == "in_past"
+    assert check_slot("checkup", local(MONDAY, 10) + timedelta(weeks=9), [], STAFF, NOW) == (
+        "beyond_horizon"
+    )
+    assert check_slot("checkup", local(date(2026, 12, 25), 10), [], STAFF, NOW) == "outside_hours"
+
+
+def test_check_slot_keeps_emergency_holds_for_emergency_exams() -> None:
+    held = [local(MONDAY, 8), local(MONDAY, 13)]
+
+    for start in held:
+        assert check_slot("checkup", start, [], [DR_ADAMS], NOW) == "unavailable"
+        assert check_slot("checkup", start, [], STAFF, NOW, provider_id=DR_ADAMS.id) == (
+            "unavailable"
+        )
+        assert check_slot("checkup", start, [], STAFF, NOW, provider_id=DR_BROOKS.id) == "ok"
+        assert check_slot("emergency_exam", start, [], [DR_ADAMS], NOW) == "ok"
+
+
+def test_check_slot_rejects_booked_and_unqualified_providers() -> None:
+    booked = [Interval(HYGIENIST.id, local(MONDAY, 10), local(MONDAY, 11))]
+
+    assert check_slot("cleaning", local(MONDAY, 10, 30), booked, STAFF, NOW) == "unavailable"
+    assert check_slot("cleaning", local(MONDAY, 11), booked, STAFF, NOW) == "ok"
+    assert check_slot("cleaning", local(MONDAY, 9), [], [DR_ADAMS, DR_BROOKS], NOW) == (
+        "unavailable"
+    )
+    assert check_slot("checkup", local(MONDAY, 9), [], STAFF, NOW, provider_id=HYGIENIST.id) == (
+        "unavailable"
+    )
+
+
+def test_check_slot_rejects_unknown_types_and_naive_datetimes() -> None:
+    with pytest.raises(ValueError, match="whitening"):
+        check_slot("whitening", local(MONDAY, 10), [], STAFF, NOW)
+    with pytest.raises(ValueError, match="timezone"):
+        check_slot("checkup", datetime(2026, 12, 14, 10), [], STAFF, NOW)
