@@ -48,3 +48,26 @@ jobs:
 
       - name: Build image
         run: docker build --tag receptionist:ci .
+
+  terraform:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: infra
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: hashicorp/setup-terraform@v4
+        with:
+          terraform_version: 1.17.3
+
+      - name: Format
+        run: terraform fmt -check -recursive
+
+      # No backend and no Azure sign-in: this checks the configuration, never a plan.
+      - name: Init
+        run: terraform init -backend=false -input=false
+
+      - name: Validate
+        run: terraform validate

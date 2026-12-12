@@ -26,7 +26,16 @@ htmlcov/
 .terraform/
 *.tfstate*
 *.tfvars
+*.tfvars.json
+*.tfplan
 crash.log
+crash.*.log
+override.tf
+override.tf.json
+*_override.tf
+*_override.tf.json
+.terraformrc
+terraform.rc
 
 # Editors and OS
 .idea/

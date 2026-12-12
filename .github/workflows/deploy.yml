@@ -1,0 +1,160 @@
+name: Deploy
+
+# Runs on a version tag or by hand, never on a push to a branch. A manual run with "deploy"
+# off only builds and pushes the image (the first image, before the infrastructure exists).
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      deploy:
+        description: Roll the image out to Azure (off only builds and pushes it)
+        type: boolean
+        default: true
+
+permissions: {}
+
+concurrency:
+  group: deploy
+  cancel-in-progress: false
+
+# Names fixed in infra/main.tf; nothing here identifies a subscription or tenant.
+env:
+  RESOURCE_GROUP: rg-voice-receptionist
+  CONTAINER_APP: receptionist
+  MIGRATION_JOB: receptionist-migrate
+  SEED_JOB: receptionist-seed
+
+jobs:
+  image:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      image: ${{ steps.tags.outputs.image }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Image tags
+        id: tags
+        run: |
+          repo="ghcr.io/${GITHUB_REPOSITORY,,}"
+          image="${repo}:sha-${GITHUB_SHA::12}"
+          tags="${image}"
+          if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
+            if [[ ! "${GITHUB_REF_NAME}" =~ ^v[0-9A-Za-z._-]+$ ]]; then
+              echo "::error::Release tags look like v1.2.3 (letters, digits, '.', '_' and '-' after the v)"
+              exit 1
+            fi
+            tags="${tags},${repo}:${GITHUB_REF_NAME}"
+          fi
+          echo "image=${image}" >> "${GITHUB_OUTPUT}"
+          echo "tags=${tags}" >> "${GITHUB_OUTPUT}"
+
+      - uses: docker/setup-buildx-action@v4
+
+      - uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - uses: docker/build-push-action@v7
+        with:
+          context: .
+          push: true
+          tags: ${{ steps.tags.outputs.tags }}
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+
+  deploy:
+    needs: image
+    if: github.event_name == 'push' || inputs.deploy
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    # The environment gives the OIDC token a fixed subject for the federated credential.
+    environment: production
+    permissions:
+      id-token: write
+      contents: read
+    env:
+      IMAGE: ${{ needs.image.outputs.image }}
+    steps:
+      - uses: azure/login@v3
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+
+      # Every az command prints nothing or one bare value: the log is public, and resource
+      # JSON holds ids and addresses.
+      - name: Run migrations
+        run: |
+          az config set extension.use_dynamic_install=yes_without_prompt --only-show-errors
+          az containerapp job update --name "${MIGRATION_JOB}" --resource-group "${RESOURCE_GROUP}" \
+            --image "${IMAGE}" --output none --only-show-errors
+          execution=$(az containerapp job start --name "${MIGRATION_JOB}" \
+            --resource-group "${RESOURCE_GROUP}" --query name --output tsv --only-show-errors)
+          if [[ -z "${execution}" ]]; then
+            echo "::error::The migrations job did not start"
+            exit 1
+          fi
+          for _ in $(seq 1 60); do
+            status=$(az containerapp job execution show --name "${MIGRATION_JOB}" \
+              --resource-group "${RESOURCE_GROUP}" --job-execution-name "${execution}" \
+              --query properties.status --output tsv --only-show-errors)
+            echo "Migration: ${status}"
+            case "${status}" in
+              Succeeded) exit 0 ;;
+              Failed|Stopped|Degraded) exit 1 ;;
+            esac
+            sleep 10
+          done
+          echo "Migration did not finish in 10 minutes"
+          exit 1
+
+      - name: Update the app
+        run: |
+          az containerapp update --name "${CONTAINER_APP}" --resource-group "${RESOURCE_GROUP}" \
+            --image "${IMAGE}" --output none --only-show-errors
+
+      # The seed job is started only by the owner; keep it on the image that matches the schema.
+      - name: Point the seed job at the image
+        run: |
+          az containerapp job update --name "${SEED_JOB}" --resource-group "${RESOURCE_GROUP}" \
+            --image "${IMAGE}" --output none --only-show-errors
+
+      # The app scales to zero, so the first request may wait for a cold start. The check passes
+      # only once the newest revision (the one running this image) is the ready one, so an old
+      # revision answering /health does not count.
+      - name: Smoke test
+        run: |
+          fqdn=$(az containerapp show --name "${CONTAINER_APP}" --resource-group "${RESOURCE_GROUP}" \
+            --query properties.configuration.ingress.fqdn --output tsv --only-show-errors)
+          if [[ -z "${fqdn}" ]]; then
+            echo "::error::The app has no ingress address"
+            exit 1
+          fi
+          echo "::add-mask::${fqdn}"
+          query="properties.latestReadyRevisionName == properties.latestRevisionName && properties.template.containers[0].image == '${IMAGE}'"
+          ready=false
+          for _ in $(seq 1 60); do
+            # Wakes a replica if the app has scaled to zero; failures here are expected.
+            curl --silent --output /dev/null --max-time 10 "https://${fqdn}/health" || true
+            ready=$(az containerapp show --name "${CONTAINER_APP}" --resource-group "${RESOURCE_GROUP}" \
+              --query "${query}" --output tsv --only-show-errors)
+            echo "New revision ready: ${ready}"
+            [[ "${ready,,}" == "true" ]] && break
+            sleep 10
+          done
+          if [[ "${ready,,}" != "true" ]]; then
+            echo "::error::The new revision was not ready after 10 minutes"
+            exit 1
+          fi
+          curl --fail --silent --show-error --output /dev/null \
+            --retry 12 --retry-delay 10 --retry-all-errors --max-time 30 \
+            "https://${fqdn}/health"
+          echo "GET /health answered 200 from the new revision"

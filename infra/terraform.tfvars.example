@@ -1,0 +1,21 @@
+# Copy to terraform.tfvars (git-ignored) and fill in. Placeholders only: never commit real values.
+
+location  = "eastus2" # centralus, eastus2 or westus2
+app_image = "ghcr.io/<github-owner>/voice-receptionist:sha-<commit>"
+
+# At least 32 characters: python -c "import secrets; print(secrets.token_urlsafe(32))"
+access_key = "change-me-to-at-least-32-random-characters"
+
+# The audience of Call Automation's tokens. Keep the placeholder for the first apply, then
+# copy the value from the app's log (docs/running-locally.md, step 4) and apply again.
+acs_resource_id = "change-me"
+
+# Empty for browser calling only; E.164 (+1...) once a number is bought.
+acs_phone_number       = ""
+allowed_caller_numbers = ""
+
+budget_alert_email = "you@example.com"
+
+# Optional:
+# app_min_replicas = 1   # keep one replica warm (billed) instead of scaling to zero
+# voice_live_prices_usd_per_1m = { audio_input = "0", audio_output = "0", text = "0" }

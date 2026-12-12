@@ -1,6 +1,6 @@
 # syntax=docker/dockerfile:1
 
-FROM python:3.12.13-slim AS builder
+FROM python:3.12.16-slim AS builder
 
 ENV UV_COMPILE_BYTECODE=1 \
     UV_LINK_MODE=copy \
@@ -21,12 +21,17 @@ COPY src ./src
 RUN uv sync --locked --no-dev --no-editable
 
 
-FROM python:3.12.13-slim AS runtime
+FROM python:3.12.16-slim AS runtime
 
 RUN groupadd --system app && useradd --system --gid app --no-create-home app
 
 WORKDIR /app
 COPY --from=builder --chown=app:app /app/.venv /app/.venv
+# Migrations (`alembic upgrade head`) and the synthetic data seed (`python scripts/seed.py`)
+# run from this image too, as separate jobs, so their scripts and config ship with it.
+COPY alembic.ini ./
+COPY migrations ./migrations
+COPY scripts ./scripts
 
 ENV PATH="/app/.venv/bin:${PATH}" \
     PYTHONDONTWRITEBYTECODE=1 \

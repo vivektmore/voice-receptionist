@@ -1186,6 +1186,7 @@ dependencies = [
     { name = "azure-communication-identity" },
     { name = "azure-identity" },
     { name = "azure-storage-blob" },
+    { name = "faker" },
     { name = "fastapi" },
     { name = "mcp" },
     { name = "psycopg", extra = ["binary"] },
@@ -1200,7 +1201,6 @@ dependencies = [
 
 [package.dev-dependencies]
 dev = [
-    { name = "faker" },
     { name = "httpx2" },
     { name = "mypy" },
     { name = "pre-commit" },
@@ -1219,6 +1219,7 @@ requires-dist = [
     { name = "azure-communication-identity", specifier = ">=1.5.0" },
     { name = "azure-identity", specifier = ">=1.27.1" },
     { name = "azure-storage-blob", specifier = ">=12.31.1" },
+    { name = "faker", specifier = ">=33" },
     { name = "fastapi", specifier = ">=0.115" },
     { name = "mcp", specifier = ">=2.3,<3" },
     { name = "psycopg", extras = ["binary"], specifier = ">=3.2" },
@@ -1233,7 +1234,6 @@ requires-dist = [
 
 [package.metadata.requires-dev]
 dev = [
-    { name = "faker", specifier = ">=33" },
     { name = "httpx2", specifier = ">=2.18.1" },
     { name = "mypy", specifier = ">=1.14" },
     { name = "pre-commit", specifier = ">=4.0" },

@@ -12,6 +12,7 @@ dependencies = [
     "azure-communication-identity>=1.5.0",
     "azure-identity>=1.27.1",
     "azure-storage-blob>=12.31.1",
+    "faker>=33",
     "fastapi>=0.115",
     "mcp>=2.3,<3",
     "psycopg[binary]>=3.2",
@@ -29,7 +30,6 @@ receptionist-mcp = "receptionist.mcp_server:main"
 
 [dependency-groups]
 dev = [
-    "faker>=33",
     "httpx2>=2.18.1",
     "mypy>=1.14",
     "pre-commit>=4.0",
