@@ -93,7 +93,18 @@ must match the `aud` claim exactly as it appears in a token. To read it:
 
 Every call ends after `MAX_CALL_SECONDS` (at most 300) from when it was answered.
 
-## 6. Place a phone call
+## 6. Take a handoff at the front desk
+
+1. In a second browser window, open `<PUBLIC_BASE_URL>/front-desk?key=<ACCESS_KEY>` and
+   keep it open: it can take calls only while it is open. The first visit makes the front
+   desk's own ACS identity and stores it in the database.
+2. Place a browser call (step 5) and ask for a person. The front desk page shows the
+   caller's summary card and rings for `HANDOFF_RING_SECONDS` (20 by default).
+3. Press **Answer**: you talk to the caller, and the receptionist leaves the call.
+4. If nobody answers in time, the receptionist takes a message, and the handoff is listed
+   under missed handoffs on the front desk page, with its summary, for a callback.
+
+## 7. Place a phone call
 
 With `ACS_PHONE_NUMBER` and `ALLOWED_CALLER_NUMBERS` set, call the clinic number from an
 allowed phone: the receptionist answers. A call from any other number is rejected without

@@ -1,0 +1,50 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Swanvik Dental Studio: front desk</title>
+  <style>
+    body { font-family: system-ui, sans-serif; margin: 0; color: #1d2a33; background: #f6f8f9; }
+    main { max-width: 44rem; margin: 0 auto; padding: 2rem 1rem; }
+    h1 { font-size: 1.5rem; margin: 0 0 1rem; }
+    h2 { font-size: 1.15rem; margin: 1.5rem 0 0.5rem; }
+    .controls { display: flex; gap: 0.75rem; align-items: center; margin-bottom: 1rem; }
+    button { font-size: 1rem; padding: 0.6rem 1.2rem; border-radius: 0.4rem; border: 0; cursor: pointer; }
+    #answer { background: #1b6e5a; color: #fff; }
+    #hang-up { background: #b3261e; color: #fff; }
+    button:disabled { opacity: 0.5; cursor: default; }
+    #status { color: #4a5a64; }
+    ul.cards { list-style: none; margin: 0; padding: 0; }
+    .card { background: #fff; border: 1px solid #d5dde2; border-left: 0.35rem solid #1b6e5a;
+            border-radius: 0.4rem; padding: 0.75rem 1rem; margin: 0 0 0.75rem; }
+    .card.urgent { border-left-color: #b3261e; }
+    .card h3 { margin: 0 0 0.25rem; font-size: 1.05rem; }
+    .card .meta { margin: 0 0 0.5rem; color: #4a5a64; }
+    .card dl { display: grid; grid-template-columns: max-content 1fr; gap: 0.25rem 0.75rem; margin: 0; }
+    .card dt { font-weight: 600; }
+    .card dd { margin: 0; }
+    .card dd ul { margin: 0; padding-left: 1.1rem; }
+    .empty { color: #4a5a64; }
+    footer { max-width: 44rem; margin: 0 auto; padding: 1rem; font-size: 0.85rem; color: #4a5a64; }
+  </style>
+</head>
+<body>
+  <main>
+    <h1>Swanvik Dental Studio front desk</h1>
+    <div class="controls">
+      <button id="answer" type="button" disabled>Answer</button>
+      <button id="hang-up" type="button" disabled>Hang up</button>
+      <span id="status" role="status">Starting...</span>
+    </div>
+    <h2>Incoming handoff</h2>
+    <ul id="incoming" class="cards" aria-live="assertive"><li class="empty">Nobody is waiting.</li></ul>
+    <h2>Missed handoffs</h2>
+    <ul id="missed" class="cards" aria-live="polite"><!-- missed handoffs --></ul>
+  </main>
+  <footer>
+    <p>Swanvik Dental Studio is a fictional dental clinic used as the reference business; all data is synthetic.</p>
+  </footer>
+  <script type="module" src="/front-desk.js"></script>
+</body>
+</html>

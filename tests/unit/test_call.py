@@ -16,6 +16,7 @@ from receptionist.call import (
     MESSAGE_LINE,
     TAKE_A_MESSAGE,
     TRANSFER_LINE,
+    TRANSFERRING,
     CallOrchestrator,
     CallRecord,
     HandoffOutcome,
@@ -625,8 +626,9 @@ async def test_a_missed_emergency_handoff_points_the_caller_to_911_first(
     )
 
     assert session.said == [TRANSFER_LINE, message]
-    assert "911" in EMERGENCY_LINE
-    assert "emergency room" in EMERGENCY_LINE
+    assert EMERGENCY_LINE == (
+        "If this is severe, please call 911 or go to the nearest emergency room."
+    )
     assert record.outcome == "missed_handoff"
     assert record.handoff is not None
     assert record.handoff.urgency == "urgent"
@@ -1354,3 +1356,80 @@ async def test_system_clock_moves_forward() -> None:
 
     assert clock.monotonic() >= before
     assert wall.tzinfo is not None
+
+
+# --- Ending the call ----------------------------------------------------------------------
+
+
+async def test_the_agent_ends_the_call_after_its_goodbye_has_played(settings: Settings) -> None:
+    session = Script(
+        [
+            AudioOut(b"\x01\x00"),
+            AgentTranscript("Thank you for calling, goodbye."),
+            call("c1", "end_call", {}),
+        ],
+        hang=True,
+    )
+    speaker = Speaker()
+
+    record = await run_call(make(session, settings), FrontDesk(session), speaker=speaker)
+
+    assert speaker.played == [b"\x01\x00"]  # the goodbye is heard before the call ends
+    assert session.function_results == [("c1", {"status": "ending"})]
+    assert session.responded == [False]
+    assert record.outcome == "completed"
+    assert record.handoff is None
+    assert session.closed
+
+
+async def test_a_message_taken_after_a_missed_handoff_ends_with_end_call(
+    settings: Settings,
+) -> None:
+    session = Script(
+        [
+            AudioOut(b"\x01\x00"),  # "Let me connect you."
+            call("c1", "transfer_to_front_desk", ASKED_FOR_PERSON),
+            ResponseStarted(),
+            UserTranscript("Bo Chen, 212 555 0101, about my bill.", final=True),
+            AgentTranscript("Thank you, I will pass that on. Goodbye."),
+            call("c2", "end_call", {}),
+        ],
+        hang=True,
+    )
+    session.wait_before[2] = session.spoken(MESSAGE_LINE)
+    desk = FrontDesk(session, answer="missed")
+
+    record = await run_call(make(session, settings), desk)
+
+    assert session.said == [MESSAGE_LINE]
+    assert session.function_results == [
+        ("c1", {"status": "transferring"}),
+        ("c2", {"status": "ending"}),
+    ]
+    assert record.outcome == "missed_handoff"
+    assert record.handoff == desk.summaries[0]
+
+
+async def test_ending_the_call_while_the_front_desk_rings_is_refused(settings: Settings) -> None:
+    refused = anyio.Event()
+    session = Script(
+        [
+            AudioOut(b"\x01\x00"),
+            call("c1", "transfer_to_front_desk", ASKED_FOR_PERSON),
+            call("c2", "end_call", {}),
+            AgentTranscript("(after the refusal)"),
+        ],
+        hang=True,
+        signal_before={3: refused},
+    )
+    desk = FrontDesk(session, answer="answered", ring=refused.wait)
+
+    record = await run_call(make(session, settings), desk)
+
+    assert ("c2", {"error": TRANSFERRING}) in session.function_results
+    assert record.outcome == "handed_off"
+
+
+def test_the_message_instruction_lets_the_agent_end_the_call() -> None:
+    assert "end_call" in TAKE_A_MESSAGE
+    assert "callback number" in TAKE_A_MESSAGE

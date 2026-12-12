@@ -18,6 +18,7 @@ RESOURCE_ID = (
     "/providers/Microsoft.Communication/communicationServices/example"
 )
 AGENT_ID = "8:acs:example-resource_agent"
+DESK_ID = "8:acs:example-resource_desk"
 CALLER_ID = "8:acs:example-resource_caller"
 KEY_ID = "test-key"
 
@@ -30,6 +31,10 @@ class FakeCallControl:
     answers: list[dict[str, str]] = field(default_factory=list)
     rejects: list[str] = field(default_factory=list)
     hang_ups: list[str] = field(default_factory=list)
+    leaves: list[str] = field(default_factory=list)
+    rings: list[dict[str, Any]] = field(default_factory=list)
+    cancelled_rings: list[tuple[str, str]] = field(default_factory=list)
+    removed: list[tuple[str, str]] = field(default_factory=list)
     recordings: list[dict[str, str]] = field(default_factory=list)
     closed: bool = False
 
@@ -60,6 +65,37 @@ class FakeCallControl:
     async def hang_up(self, call_connection_id: str) -> None:
         self.hang_ups.append(call_connection_id)
 
+    async def leave(self, call_connection_id: str) -> None:
+        self.leaves.append(call_connection_id)
+
+    async def add_participant(
+        self,
+        call_connection_id: str,
+        target_raw_id: str,
+        *,
+        invitation_timeout: int,
+        operation_context: str,
+    ) -> str:
+        self.rings.append(
+            {
+                "call_connection_id": call_connection_id,
+                "target": target_raw_id,
+                "invitation_timeout": invitation_timeout,
+                "operation_context": operation_context,
+            }
+        )
+        return f"invitation-{len(self.rings)}"
+
+    async def cancel_add_participant(
+        self, call_connection_id: str, invitation_id: str, *, operation_context: str
+    ) -> None:
+        self.cancelled_rings.append((call_connection_id, invitation_id))
+
+    async def remove_participant(
+        self, call_connection_id: str, target_raw_id: str, *, operation_context: str
+    ) -> None:
+        self.removed.append((call_connection_id, target_raw_id))
+
     async def start_recording(
         self, server_call_id: str, *, callback_url: str, container_url: str
     ) -> str:
@@ -80,6 +116,8 @@ class FakeCallControl:
 class FakeIdentities:
     agents_created: int = 0
     callers_created: int = 0
+    identities_created: int = 0
+    tokens_issued: list[str] = field(default_factory=list)
     closed: bool = False
 
     async def caller(self) -> CallerCredentials:
@@ -93,6 +131,18 @@ class FakeIdentities:
     async def agent(self) -> str:
         self.agents_created += 1
         return AGENT_ID
+
+    async def create_identity(self) -> str:
+        self.identities_created += 1
+        return DESK_ID
+
+    async def token_for(self, user_id: str) -> CallerCredentials:
+        self.tokens_issued.append(user_id)
+        return CallerCredentials(
+            user_id=user_id,
+            token="desk-voip-token",  # noqa: S106 (a placeholder)
+            expires_on=datetime(2027, 1, 4, 15, 0, tzinfo=UTC),
+        )
 
     async def aclose(self) -> None:
         self.closed = True

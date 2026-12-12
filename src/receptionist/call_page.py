@@ -1,9 +1,10 @@
 """The call page: a browser calls the agent through ACS, and follows the live transcript.
 
-The page is for the owner only. `GET /?key=<ACCESS_KEY>` checks the key in constant time,
-sets a session cookie (HttpOnly, Secure, SameSite=Strict, a signed token that expires,
-never the key itself) and redirects to `/`, so the key leaves the address bar. Every other
-route here needs that cookie.
+The page is for the owner only, like the front desk page (`front_desk`), which shares the
+helpers here. `GET /?key=<ACCESS_KEY>` checks the key in constant time, sets a session
+cookie (HttpOnly, Secure, SameSite=Strict, a signed token that expires, never the key
+itself) and redirects to `/`, so the key leaves the address bar. Every other route here
+needs that cookie.
 
 The live transcript is a Server-Sent Events stream, `GET /api/transcript?caller=<id>`,
 keyed by the caller identity `POST /api/token` handed out; it ends with the call.
@@ -21,7 +22,7 @@ from importlib import resources
 from typing import Literal
 
 import anyio
-from fastapi import APIRouter, Query, Request
+from fastapi import APIRouter, Query, Request, WebSocket
 from fastapi.responses import (
     HTMLResponse,
     JSONResponse,
@@ -55,20 +56,26 @@ PAGE_HEADERS = {
 CALL_SDK_HOSTS = ("*.skype.com", "*.microsoft.com", "*.azure.net", "*.azure.com", "*.office.com")
 
 
+type Asset = Literal["call.html", "call.js", "front-desk.html", "front-desk.js"]
+
+
 @functools.cache
-def _content_security_policy() -> str:
+def content_security_policy(page: Asset, own_socket: str | None = None) -> str:
+    """The policy for one of the owner's pages; `own_socket` is the origin of this app's
+    own WebSocket, if the page opens one."""
     # The page's one inline <style> block, allowed by its hash.
-    style = _asset("call.html").split("<style>", 1)[1].split("</style>", 1)[0]
+    style = asset(page).split("<style>", 1)[1].split("</style>", 1)[0]
     style_hash = base64.b64encode(hashlib.sha256(style.encode()).digest())
     connect = " ".join(
         f"{scheme}://{host}" for host in CALL_SDK_HOSTS for scheme in ("https", "wss")
     )
+    own = "'self'" if own_socket is None else f"'self' {own_socket}"
     return "; ".join(
         [
             "default-src 'self'",
             "script-src 'self' https://cdn.jsdelivr.net",
             f"style-src 'self' 'sha256-{style_hash.decode()}'",
-            f"connect-src 'self' {connect}",
+            f"connect-src {own} {connect}",
             "img-src 'self' data:",
             "media-src 'self' blob:",
             "worker-src 'self' blob:",
@@ -84,11 +91,11 @@ router = APIRouter()
 
 
 @functools.cache
-def _asset(name: Literal["call.html", "call.js"]) -> str:
+def asset(name: Asset) -> str:
     return resources.files("receptionist").joinpath("web", name).read_text(encoding="utf-8")
 
 
-def _calling(request: Request) -> Calling:
+def _calling(request: Request | WebSocket) -> Calling:
     calling: Calling = request.app.state.calling
     return calling
 
@@ -100,7 +107,8 @@ def _is_access_key(calling: Calling, candidate: str) -> bool:
     return hmac.compare_digest(candidate.encode(), expected.encode())
 
 
-def _is_owner(request: Request) -> bool:
+def is_owner(request: Request | WebSocket) -> bool:
+    """Whether the request carries the owner's session cookie."""
     calling = _calling(request)
     key = calling.settings.access_key
     session = request.cookies.get(SESSION_COOKIE)
@@ -109,7 +117,7 @@ def _is_owner(request: Request) -> bool:
     return tokens.is_valid(key, session, "page", "owner", None, calling.clock.now())
 
 
-def _unauthorized() -> Response:
+def unauthorized() -> Response:
     return Response(
         "This page needs the access key.",
         status_code=401,
@@ -118,51 +126,57 @@ def _unauthorized() -> Response:
     )
 
 
+def enter_with_key(request: Request, key: str, location: str) -> Response:
+    """`?key=<ACCESS_KEY>` on one of the owner's pages: set the session cookie and redirect
+    to `location`, so the key leaves the address bar."""
+    calling = _calling(request)
+    if not _is_access_key(calling, key):
+        logger.warning("Refused an owner's page: wrong access key")
+        return unauthorized()
+    session = tokens.issue(
+        calling.settings.access_key,
+        "page",
+        "owner",
+        None,
+        SESSION_LIFETIME,
+        calling.clock.now(),
+    )
+    response = RedirectResponse(location, status_code=303, headers=PAGE_HEADERS)
+    response.set_cookie(
+        SESSION_COOKIE,
+        session,
+        max_age=int(SESSION_LIFETIME.total_seconds()),
+        httponly=True,
+        secure=True,
+        samesite="strict",
+    )
+    return response
+
+
 @router.get("/", include_in_schema=False)
 async def call_page(request: Request, key: str | None = Query(default=None)) -> Response:
-    calling = _calling(request)
     if key is not None:
-        if not _is_access_key(calling, key):
-            logger.warning("Refused the call page: wrong access key")
-            return _unauthorized()
-        session = tokens.issue(
-            calling.settings.access_key,
-            "page",
-            "owner",
-            None,
-            SESSION_LIFETIME,
-            calling.clock.now(),
-        )
-        response = RedirectResponse("/", status_code=303, headers=PAGE_HEADERS)
-        response.set_cookie(
-            SESSION_COOKIE,
-            session,
-            max_age=int(SESSION_LIFETIME.total_seconds()),
-            httponly=True,
-            secure=True,
-            samesite="strict",
-        )
-        return response
-    if not _is_owner(request):
-        return _unauthorized()
+        return enter_with_key(request, key, "/")
+    if not is_owner(request):
+        return unauthorized()
     return HTMLResponse(
-        _asset("call.html"),
-        headers={**PAGE_HEADERS, "Content-Security-Policy": _content_security_policy()},
+        asset("call.html"),
+        headers={**PAGE_HEADERS, "Content-Security-Policy": content_security_policy("call.html")},
     )
 
 
 @router.get("/call.js", include_in_schema=False)
 async def call_script(request: Request) -> Response:
-    if not _is_owner(request):
-        return _unauthorized()
-    return Response(_asset("call.js"), media_type="text/javascript", headers=PAGE_HEADERS)
+    if not is_owner(request):
+        return unauthorized()
+    return Response(asset("call.js"), media_type="text/javascript", headers=PAGE_HEADERS)
 
 
 @router.post("/api/token", include_in_schema=False)
 async def caller_token(request: Request) -> Response:
     """A new ACS identity and VoIP token for this page, and the identity it should call."""
-    if not _is_owner(request):
-        return _unauthorized()
+    if not is_owner(request):
+        return unauthorized()
     calling = _calling(request)
     credentials = await calling.identities.caller()
     target = await calling.agent_id()
@@ -179,8 +193,8 @@ async def caller_token(request: Request) -> Response:
 
 @router.get("/api/transcript", include_in_schema=False)
 async def transcript(request: Request, caller: str = Query()) -> Response:
-    if not _is_owner(request):
-        return _unauthorized()
+    if not is_owner(request):
+        return unauthorized()
     calling = _calling(request)
     return StreamingResponse(
         _transcript_events(calling, caller),

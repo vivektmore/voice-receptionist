@@ -92,6 +92,7 @@ def test_prompt_states_the_rules_the_tools_rely_on() -> None:
         "asks for a person",
         "911",
         "callback number",
+        "end_call",
     ):
         assert phrase in prompt
 

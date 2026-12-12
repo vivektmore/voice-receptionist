@@ -5,8 +5,9 @@
 - The tokens Call Automation signs its callbacks and media connections with (RS256, issuer
   `ISSUER`, audience: the ACS resource id), checked against its published keys.
 - The media WebSocket's JSON messages: caller audio in, agent audio and `StopAudio` out.
-- `CallControl` (answer, reject, hang up, record) and `IdentityIssuer` (ACS identities and
-  VoIP tokens for the call page), with implementations over the official SDKs.
+- `CallControl` (answer, reject, hang up or leave, ring someone in, record) and
+  `IdentityIssuer` (ACS identities and VoIP tokens for the call page and the front desk),
+  with implementations over the official SDKs.
 
 Everything the rest of the app uses is typed here; the SDKs stay behind these classes.
 """
@@ -27,6 +28,7 @@ from azure.communication.callautomation import (
     AudioFormat,
     AzureBlobContainerRecordingStorage,
     CallRejectReason,
+    CommunicationUserIdentifier,
     MediaStreamingAudioChannelType,
     MediaStreamingContentType,
     MediaStreamingOptions,
@@ -37,6 +39,7 @@ from azure.communication.callautomation import (
 )
 from azure.communication.callautomation.aio import CallAutomationClient
 from azure.communication.identity import CommunicationTokenScope
+from azure.communication.identity import CommunicationUserIdentifier as IdentityUser
 from azure.communication.identity.aio import CommunicationIdentityClient
 from azure.core.pipeline.transport import AsyncHttpTransport
 from azure.core.rest import AsyncHttpResponse, HttpRequest
@@ -330,6 +333,34 @@ class CallControl(Protocol):
         """End the call for everyone on it."""
         ...
 
+    async def leave(self, call_connection_id: str) -> None:
+        """Take this app off a call that has others on it; they stay connected."""
+        ...
+
+    async def add_participant(
+        self,
+        call_connection_id: str,
+        target_raw_id: str,
+        *,
+        invitation_timeout: int,
+        operation_context: str,
+    ) -> str:
+        """Ring an ACS identity into the call for at most `invitation_timeout` seconds;
+        returns the invitation id. `AddParticipantSucceeded` or `AddParticipantFailed` follows
+        on the call's callback address, carrying `operation_context`."""
+        ...
+
+    async def cancel_add_participant(
+        self, call_connection_id: str, invitation_id: str, *, operation_context: str
+    ) -> None:
+        """Stop ringing; `CancelAddParticipantSucceeded` or, if it was already answered,
+        `CancelAddParticipantFailed` follows."""
+        ...
+
+    async def remove_participant(
+        self, call_connection_id: str, target_raw_id: str, *, operation_context: str
+    ) -> None: ...
+
     async def start_recording(
         self, server_call_id: str, *, callback_url: str, container_url: str
     ) -> str:
@@ -400,6 +431,44 @@ class SdkCallControl:
         connection = self._calls().get_call_connection(call_connection_id)
         await connection.hang_up(is_for_everyone=True)
 
+    async def leave(self, call_connection_id: str) -> None:
+        connection = self._calls().get_call_connection(call_connection_id)
+        await connection.hang_up(is_for_everyone=False)
+
+    async def add_participant(
+        self,
+        call_connection_id: str,
+        target_raw_id: str,
+        *,
+        invitation_timeout: int,
+        operation_context: str,
+    ) -> str:
+        connection = self._calls().get_call_connection(call_connection_id)
+        result = await connection.add_participant(
+            CommunicationUserIdentifier(target_raw_id),
+            invitation_timeout=invitation_timeout,
+            operation_context=operation_context,
+        )
+        if not result.invitation_id:
+            raise RuntimeError("Call Automation rang without an invitation id.")
+        return result.invitation_id
+
+    async def cancel_add_participant(
+        self, call_connection_id: str, invitation_id: str, *, operation_context: str
+    ) -> None:
+        connection = self._calls().get_call_connection(call_connection_id)
+        await connection.cancel_add_participant_operation(
+            invitation_id, operation_context=operation_context
+        )
+
+    async def remove_participant(
+        self, call_connection_id: str, target_raw_id: str, *, operation_context: str
+    ) -> None:
+        connection = self._calls().get_call_connection(call_connection_id)
+        await connection.remove_participant(
+            CommunicationUserIdentifier(target_raw_id), operation_context=operation_context
+        )
+
     async def start_recording(
         self, server_call_id: str, *, callback_url: str, container_url: str
     ) -> str:
@@ -437,6 +506,14 @@ class IdentityIssuer(Protocol):
         """A new identity for the agent: the target the call page calls."""
         ...
 
+    async def create_identity(self) -> str:
+        """A new identity, kept by the caller (the front desk's)."""
+        ...
+
+    async def token_for(self, user_id: str) -> CallerCredentials:
+        """A VoIP token for an identity made earlier."""
+        ...
+
     async def aclose(self) -> None: ...
 
 
@@ -467,8 +544,21 @@ class SdkIdentityIssuer:
         )
 
     async def agent(self) -> str:
+        return await self.create_identity()
+
+    async def create_identity(self) -> str:
         user = await self._identities().create_user()
         return user.raw_id
+
+    async def token_for(self, user_id: str) -> CallerCredentials:
+        token = await self._identities().get_token(
+            IdentityUser(user_id),
+            [CommunicationTokenScope.VOIP],
+            token_expires_in=VOIP_TOKEN_LIFETIME,
+        )
+        return CallerCredentials(
+            user_id=user_id, token=token.token, expires_on=_expiry(token.expires_on)
+        )
 
     async def aclose(self) -> None:
         if self._client is not None:

@@ -180,6 +180,56 @@ async def test_rejecting_hanging_up_and_recording() -> None:
     assert transport.closed
 
 
+async def test_ringing_cancelling_removing_and_leaving() -> None:
+    desk = "8:acs:example-resource_desk"
+    transport = FakeTransport(
+        (202, {"invitationId": "invitation-1", "operationContext": "front-desk-handoff"}),
+        (202, {"invitationId": "invitation-1", "operationContext": "front-desk-handoff"}),
+        (202, {"operationContext": "front-desk-handoff"}),
+        (204, None),
+    )
+    control = SdkCallControl(CONNECTION_STRING, transport=transport)
+
+    invitation = await control.add_participant(
+        "connection-1", desk, invitation_timeout=20, operation_context="front-desk-handoff"
+    )
+    await control.cancel_add_participant(
+        "connection-1", invitation, operation_context="front-desk-handoff"
+    )
+    await control.remove_participant("connection-1", desk, operation_context="front-desk-handoff")
+    await control.leave("connection-1")
+
+    assert invitation == "invitation-1"
+    add, cancel, remove, leave = transport.requests
+    assert add.url.startswith(
+        "https://acs.example.com/calling/callConnections/connection-1/participants:add?"
+    )
+    body = transport.body(0)
+    assert body["participantToAdd"]["rawId"] == desk
+    assert body["invitationTimeoutInSeconds"] == 20
+    assert body["operationContext"] == "front-desk-handoff"
+    assert cancel.url.startswith(
+        "https://acs.example.com/calling/callConnections/connection-1/participants:cancelAddParticipant?"
+    )
+    assert transport.body(1)["invitationId"] == "invitation-1"
+    assert remove.url.startswith(
+        "https://acs.example.com/calling/callConnections/connection-1/participants:remove?"
+    )
+    assert transport.body(2)["participantToRemove"]["rawId"] == desk
+    # Leaving takes only this app off the call; the others stay connected.
+    assert leave.method == "DELETE"
+    assert leave.url.startswith("https://acs.example.com/calling/callConnections/connection-1?")
+
+
+async def test_a_ring_without_an_invitation_id_is_an_error() -> None:
+    control = SdkCallControl(CONNECTION_STRING, transport=FakeTransport((202, {})))
+
+    with pytest.raises(RuntimeError):
+        await control.add_participant(
+            "connection-1", "8:acs:x", invitation_timeout=20, operation_context="c"
+        )
+
+
 @pytest.mark.parametrize(
     ("expires_on", "expected"),
     [
@@ -230,6 +280,27 @@ async def test_a_caller_gets_a_voip_token_for_an_hour_and_the_agent_an_identity(
     assert agent == "8:acs:example_agent"
     assert transport.body(0) == {"createTokenWithScopes": ["voip"], "expiresInMinutes": 60}
     assert transport.closed
+
+
+async def test_an_identity_is_made_and_given_voip_tokens_later() -> None:
+    transport = FakeTransport(
+        (201, {"identity": {"id": "8:acs:example_desk"}}),
+        (200, {"token": "desk-voip-token", "expiresOn": "2027-01-04T15:00:00Z"}),
+    )
+    identities = SdkIdentityIssuer(CONNECTION_STRING, transport=transport)
+
+    desk = await identities.create_identity()
+    credentials = await identities.token_for(desk)
+
+    assert desk == "8:acs:example_desk"
+    assert credentials == CallerCredentials(
+        user_id="8:acs:example_desk",
+        token="desk-voip-token",  # noqa: S106 (a placeholder)
+        expires_on=datetime(2027, 1, 4, 15, 0, tzinfo=UTC),
+    )
+    _, issue = transport.requests
+    assert "/identities/8%3Aacs%3Aexample_desk/:issueAccessToken?" in issue.url
+    assert transport.body(1) == {"scopes": ["voip"], "expiresInMinutes": 60}
 
 
 # --- Signed tokens ------------------------------------------------------------------------

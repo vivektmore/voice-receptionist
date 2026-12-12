@@ -137,6 +137,17 @@ class Call(Base):
     handoff_status: Mapped[HandoffStatus | None] = mapped_column(String(16))
 
 
+class AcsIdentity(Base):
+    """An ACS identity the app keeps, under its own label (the front desk's: "front-desk").
+    Made on first need; the id lives only here, never in settings or code."""
+
+    __tablename__ = "acs_identities"
+
+    label: Mapped[str] = mapped_column(String(32), primary_key=True)
+    raw_id: Mapped[str] = mapped_column(String(256))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
 class AuditLog(Base):
     __tablename__ = "audit_log"
     __table_args__ = (Index(None, "call_id"),)

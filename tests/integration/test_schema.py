@@ -20,7 +20,15 @@ from receptionist.db import (
 )
 from receptionist.scheduling import APPOINTMENT_TYPES
 
-TABLES = {"providers", "appointment_types", "patients", "appointments", "calls", "audit_log"}
+TABLES = {
+    "providers",
+    "appointment_types",
+    "patients",
+    "appointments",
+    "calls",
+    "audit_log",
+    "acs_identities",
+}
 START = datetime(2027, 1, 5, 14, 0, tzinfo=UTC)
 
 

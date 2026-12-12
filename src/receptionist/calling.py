@@ -16,6 +16,9 @@ own purpose and call, never the access key:
 Callbacks and the media socket must also carry Call Automation's signed token
 (`Authorization: Bearer`), checked against its published keys.
 
+When the front desk answers a handoff, the app leaves the call (the caller and the desk
+stay on it) instead of hanging up.
+
 The call is recorded from `CallConnected` when `RECORDING_CONTAINER_URL` is set; a recording
 that fails to start leaves the call going, marked as not recorded. What happens on a handoff,
 after a call and when a recording is ready is up to `CallingHooks`.
@@ -555,7 +558,11 @@ class Calling:
             with anyio.CancelScope(shield=True), anyio.move_on_after(HANG_UP_TIMEOUT_SECONDS):
                 if record is None:
                     await _close_quietly(tapped)  # the orchestrator closes it when it runs
-                if not line.caller_left and (record is None or record.outcome != "handed_off"):
+                if line.caller_left:
+                    pass
+                elif record is not None and record.outcome == "handed_off":
+                    await self._leave(active)  # the caller and the front desk talk on
+                else:
                     await self._hang_up(active)
                 await line.close()
         if record is not None:
@@ -580,6 +587,20 @@ class Calling:
                 logger.warning("Call %s: hanging up failed: %s", active.call_id, type(exc).__name__)
         if scope.cancelled_caught:
             logger.warning("Call %s: hanging up took too long; gave up", active.call_id)
+
+    async def _leave(self, active: ActiveCall) -> None:
+        """Take the app off a call the front desk has answered; the others stay on it, and
+        the call's media stream ends with the app's leg."""
+        if active.call_connection_id is None or active.over:
+            return
+        active.over = True
+        with anyio.move_on_after(HANG_UP_TIMEOUT_SECONDS, shield=True):
+            try:
+                await self.control.leave(active.call_connection_id)
+            except Exception as exc:
+                logger.warning(
+                    "Call %s: leaving the call failed: %s", active.call_id, type(exc).__name__
+                )
 
     async def claim_media(
         self, call_id: int, token: str, authorization: str | None

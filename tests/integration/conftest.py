@@ -16,7 +16,8 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 POSTGRES_IMAGE = "postgres:16-alpine"
 # Rows each test may add; appointment_types is reference data owned by the migration.
 TRUNCATE_TEST_DATA = text(
-    "TRUNCATE audit_log, calls, appointments, patients, providers RESTART IDENTITY CASCADE"
+    "TRUNCATE audit_log, calls, appointments, patients, providers, acs_identities "
+    "RESTART IDENTITY CASCADE"
 )
 
 

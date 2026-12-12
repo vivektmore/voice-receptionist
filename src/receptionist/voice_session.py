@@ -48,6 +48,7 @@ CONNECT_ATTEMPTS = 3
 CONNECT_BUDGET_SECONDS = 5.0
 CLOSE_TIMEOUT_SECONDS = 2.0
 TRANSFER_TOOL = "transfer_to_front_desk"
+END_CALL_TOOL = "end_call"
 # The service's answer to a `response.cancel` that found nothing running: harmless.
 CANCEL_NOT_ACTIVE = "response_cancel_not_active"
 # The service's answer to a request for a response while one is running (a race with its
@@ -190,7 +191,8 @@ class TransferRequest(BaseModel):
 
 
 def session_tools() -> list[FunctionSpec]:
-    """Everything the agent may call: the clinic tools plus the handoff to a person."""
+    """Everything the agent may call: the clinic tools, the handoff to a person and the
+    hang-up."""
     transfer: FunctionSpec = {
         "type": "function",
         "name": TRANSFER_TOOL,
@@ -202,7 +204,16 @@ def session_tools() -> list[FunctionSpec]:
         ),
         "parameters": TransferRequest.model_json_schema(),
     }
-    return [*tool_specs(), transfer]
+    end_call: FunctionSpec = {
+        "type": "function",
+        "name": END_CALL_TOOL,
+        "description": (
+            "End the call. Use it only after you have said goodbye to the caller: when they "
+            "have nothing more to ask, or after taking a message for the front desk."
+        ),
+        "parameters": {"type": "object", "properties": {}, "additionalProperties": False},
+    }
+    return [*tool_specs(), transfer, end_call]
 
 
 # --- Client events (pure) -----------------------------------------------------------------

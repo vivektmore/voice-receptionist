@@ -89,11 +89,16 @@ def test_tool_specs_include_transfer() -> None:
     specs = session_tools()
 
     names = [spec["name"] for spec in specs]
-    assert names == [spec["name"] for spec in tool_specs()] + ["transfer_to_front_desk"]
-    # The handoff belongs to the call, not to the clinic's MCP tools.
-    assert "transfer_to_front_desk" not in {spec["name"] for spec in tool_specs()}
+    assert names == [spec["name"] for spec in tool_specs()] + [
+        "transfer_to_front_desk",
+        "end_call",
+    ]
+    # The handoff and the hang-up belong to the call, not to the clinic's MCP tools.
+    assert {"transfer_to_front_desk", "end_call"}.isdisjoint(
+        {spec["name"] for spec in tool_specs()}
+    )
 
-    transfer = specs[-1]
+    transfer = specs[-2]
     assert transfer["type"] == "function"
     params = transfer["parameters"]
     assert set(params["required"]) == {"reason", "summary", "urgency"}
@@ -104,6 +109,15 @@ def test_tool_specs_include_transfer() -> None:
     ]
     assert params["properties"]["urgency"]["enum"] == ["routine", "urgent"]
     assert "pain" in transfer["description"]
+
+    end_call = specs[-1]
+    assert end_call["type"] == "function"
+    assert end_call["parameters"] == {
+        "type": "object",
+        "properties": {},
+        "additionalProperties": False,
+    }
+    assert "goodbye" in end_call["description"]
 
 
 def test_transfer_arguments_validate_with_the_same_model() -> None:

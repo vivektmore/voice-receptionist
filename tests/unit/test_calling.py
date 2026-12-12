@@ -631,3 +631,31 @@ async def test_the_watchdog_never_waits_past_the_cap_for_the_media_socket(
             await clock.advance(1)
 
             assert hang_ups(calling) == ["connection-1"]
+
+
+class BrokenLeave(FakeCallControl):
+    async def leave(self, call_connection_id: str) -> None:
+        await super().leave(call_connection_id)
+        raise RuntimeError("ACS said no")
+
+
+@pytest.mark.anyio
+async def test_leaving_a_handed_off_call_happens_once_and_a_failure_is_logged(
+    settings: Settings, caplog: pytest.LogCaptureFixture
+) -> None:
+    calling = make_calling(settings)
+    control = BrokenLeave()
+    calling.control = control
+    active = ActiveCall(
+        call_id=7, channel="phone", caller_id=None, callback_url="", call_connection_id="c-7"
+    )
+    unanswered = ActiveCall(call_id=8, channel="phone", caller_id=None, callback_url="")
+
+    with anyio.fail_after(5):
+        await calling._leave(active)
+        await calling._leave(active)
+        await calling._leave(unanswered)
+
+    assert control.leaves == ["c-7"]
+    assert active.over
+    assert "Call 7: leaving the call failed: RuntimeError" in caplog.text

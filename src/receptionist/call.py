@@ -23,6 +23,8 @@ still up and under the time cap. If the desk answers, the voice session is close
 answers, the agent says so and takes a short message (name, callback number, reason), after
 telling an urgent caller about 911 first; near the time cap it says a closing line instead.
 
+The agent ends the call itself by calling `end_call` once it has said goodbye (after a
+message, or when the caller is done); the call then ends when its last words have played.
 The call also ends when the caller hangs up, when the session ends, or at the hard stop.
 The voice session is closed on every way out, cancellation included.
 
@@ -64,6 +66,7 @@ from receptionist.mcp_server import (
     invoke_tool,
 )
 from receptionist.voice_session import (
+    END_CALL_TOOL,
     SAMPLE_RATE_HZ,
     TRANSFER_TOOL,
     AgentTranscript,
@@ -84,9 +87,7 @@ logger = logging.getLogger(__name__)
 
 # What the agent says, word for word, around a handoff.
 TRANSFER_LINE = "Let me transfer you to our front desk."
-EMERGENCY_LINE = (
-    "If this is severe, please hang up and call 911 or go to the nearest emergency room."
-)
+EMERGENCY_LINE = "If this is severe, please call 911 or go to the nearest emergency room."
 MESSAGE_LINE = (
     "I'm sorry, nobody at the front desk can take your call right now. I can take a "
     "message: may I have your name, a callback number and the reason for your call?"
@@ -106,10 +107,11 @@ PCM16_BYTES_PER_SECOND = SAMPLE_RATE_HZ * 2  # mono
 # front desk missed it (the agent goes on taking a message).
 TRANSFERRING = "The call is being transferred to the front desk; do not call any more tools."
 TAKE_A_MESSAGE = (
-    "The front desk cannot take the call. Do not call tools: take the caller's name, "
-    "callback number and reason, then end the call politely."
+    "The front desk cannot take the call. Do not call any tool but end_call: take the "
+    "caller's name, callback number and reason, say goodbye, then call end_call."
 )
 TRANSFER_STARTED = {"status": "transferring"}
+CALL_ENDING = {"status": "ending"}
 COST_QUANTUM = Decimal("0.0001")  # the precision of `calls.cost_usd`
 TOKENS_PER_PRICE_UNIT = Decimal(1_000_000)
 
@@ -367,6 +369,7 @@ class CallOrchestrator:
         self._caller_left = False
         self._session_over = False
         self._settled = False  # the call ends without a handoff; none can start now
+        self._end_requested = False  # the agent said goodbye and called `end_call`
         self._out_of_time = False  # past the time-limit handoff deadline
         self._upload_failed = False
         self._line: list[str] = []  # the words of the line the agent is saying, if any
@@ -507,8 +510,11 @@ class CallOrchestrator:
         return deadline.cancelled_caught
 
     async def _conduct(self, on_handoff: HandoffSink) -> None:
-        """The call's course: talk until the session ends or a handoff is decided."""
-        await self._wait_until(lambda: self._session_over or self._handoff_reason is not None)
+        """The call's course: talk until the session ends, the agent ends the call or a
+        handoff is decided."""
+        await self._wait_until(
+            lambda: self._session_over or self._end_requested or self._handoff_reason is not None
+        )
         if self._handoff_reason is None:
             self._settled = True
             return
@@ -535,8 +541,10 @@ class CallOrchestrator:
             self._taking_message = True
             first = f"{EMERGENCY_LINE} " if self._urgency == "urgent" else ""
             await self._say(first + MESSAGE_LINE)
-            await self._wait_until(lambda: self._session_over or self._out_of_time)
-            if self._session_over:
+            await self._wait_until(
+                lambda: self._session_over or self._end_requested or self._out_of_time
+            )
+            if self._session_over or self._end_requested:
                 return
         await self._speak(CLOSING_LINE)
 
@@ -651,6 +659,9 @@ class CallOrchestrator:
     # --- Tool calls -----------------------------------------------------------------------
 
     async def _answer(self, call: FunctionCall) -> None:
+        if call.name == END_CALL_TOOL and (self._taking_message or self._handoff_reason is None):
+            await self._end_call(call)
+            return
         if self._taking_message:
             await self._reply(call.call_id, {"error": TAKE_A_MESSAGE})
             return
@@ -707,6 +718,13 @@ class CallOrchestrator:
         # The model is told to tell the caller first; if it did not, the agent says the line.
         self._decide_handoff(request.reason, say_transfer_line=not self._agent_spoke)
         await self._reply(call.call_id, dict(TRANSFER_STARTED), respond=False)
+
+    async def _end_call(self, call: FunctionCall) -> None:
+        """The agent has said goodbye: the call ends once its last words have played."""
+        logger.info("Call %s: the agent ended the call", self._call_id)
+        self._end_requested = True
+        await self._reply(call.call_id, dict(CALL_ENDING), respond=False)
+        self._notify()
 
     def _remember(self, name: str, arguments: dict[str, Any], reply: ToolReply) -> None:
         """Note what the call reached, for the handoff summary; tokens are never kept."""
