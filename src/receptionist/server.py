@@ -40,12 +40,14 @@ def create_app(settings: Settings, engine: Engine | None = None) -> FastAPI:
     # Calls: the hooks and ACS clients on it can be replaced before the app serves.
     calls = calling.Calling.create(settings, database)
     app.state.calling = calls
-    # Handoffs ring the front desk page; one that never reached it is stored as missed.
+    # Handoffs ring the front desk page; one that never reached it is stored as missed. The
+    # front desk listens for finished calls on its own, so the app's `on_call_finished`
+    # stays free to replace.
     desk = front_desk.FrontDesk(calls, front_desk.FrontDeskStore(database))
     app.state.front_desk = desk
     calls.hooks.on_handoff = desk.provider
     calls.hooks.on_call_event = desk.on_call_event
-    calls.hooks.on_call_finished = desk.then(calls.hooks.on_call_finished)
+    calls.hooks.finish_listeners.append(desk.call_finished)
     app.router.routes.append(Route("/mcp", mcp_app, include_in_schema=False))
     app.include_router(call_page.router)
     app.include_router(front_desk.router)

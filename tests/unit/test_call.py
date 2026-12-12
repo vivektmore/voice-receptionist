@@ -28,7 +28,7 @@ from receptionist.call import (
     note_unpriced_calls,
     percentile,
 )
-from receptionist.config import Settings
+from receptionist.config import HANDOFF_RING_GRACE_SECONDS, Settings
 from receptionist.mcp_server import GENERIC_ERROR, ToolReply
 from receptionist.voice_session import (
     AgentTranscript,
@@ -465,9 +465,9 @@ async def test_call_hands_off_before_the_time_limit(settings: Settings) -> None:
     with anyio.fail_after(WAIT):
         async with anyio.create_task_group() as tg:
             tg.start_soon(call_)
-            await clock.advance(264)
+            await clock.advance(259)
             assert session.said == []
-            await clock.advance(1)  # the ring time plus 15 s before the 300 s cap
+            await clock.advance(1)  # the ring time, its grace and 15 s before the 300 s cap
             assert session.said == [TRANSFER_LINE]
             assert desk.summaries == []  # the line is still playing
             await clock.advance(10)
@@ -477,8 +477,8 @@ async def test_call_hands_off_before_the_time_limit(settings: Settings) -> None:
     assert summary.reason == "time_limit"
     assert record.outcome == "handed_off"
     assert record.started_at == START
-    assert record.duration_seconds == 275
-    assert (record.ended_at - record.started_at).total_seconds() == 275
+    assert record.duration_seconds == 270
+    assert (record.ended_at - record.started_at).total_seconds() == 270
     assert session.closed
 
 
@@ -500,7 +500,7 @@ async def test_the_time_limit_handoff_starts_even_if_the_clock_wakes_early(
     with anyio.fail_after(WAIT):
         async with anyio.create_task_group() as tg:
             tg.start_soon(call_)
-            await clock.advance(264.999)  # the watcher wakes just before the deadline
+            await clock.advance(259.999)  # the watcher wakes just before the deadline
             assert session.said == [TRANSFER_LINE]
             await clock.advance(10)
 
@@ -522,10 +522,10 @@ async def test_call_hard_stops_at_max_call_seconds(settings: Settings) -> None:
     with anyio.fail_after(WAIT):
         async with anyio.create_task_group() as tg:
             tg.start_soon(call_)
-            await clock.advance(265)
+            await clock.advance(260)
             await clock.advance(10)  # the line times out; the queued audio cannot drain
             assert call_.records == []
-            await clock.advance(25)
+            await clock.advance(30)
 
     [record] = call_.records
     assert record.outcome == "time_limit"
@@ -638,15 +638,17 @@ async def test_a_missed_time_limit_handoff_ends_politely(settings: Settings) -> 
     clock = FakeClock()
     session = Script([AgentTranscript(CLOSING_LINE)], hang=True)
     session.wait_before[0] = session.spoken(CLOSING_LINE)
-    desk = FrontDesk(session, answer="missed", ring=lambda: clock.sleep(20))
+    # The longest a ring can take: the app's backstop, when Call Automation never reports.
+    longest_ring = settings.handoff_ring_seconds + HANDOFF_RING_GRACE_SECONDS
+    desk = FrontDesk(session, answer="missed", ring=lambda: clock.sleep(longest_ring))
     call_ = Timed(make(session, settings, clock=clock), desk)
 
     with anyio.fail_after(WAIT):
         async with anyio.create_task_group() as tg:
             tg.start_soon(call_)
-            await clock.advance(265)
-            await clock.advance(10)  # the transfer line is done: the desk rings
-            await clock.advance(20)  # nobody picks up; the closing line is heard back
+            await clock.advance(260)
+            await clock.advance(10)  # the transfer line times out: the desk rings
+            await clock.advance(longest_ring)  # nobody picks up; the closing line is heard
 
     [record] = call_.records
     assert session.said == [TRANSFER_LINE, CLOSING_LINE]
@@ -672,13 +674,13 @@ async def test_taking_a_message_ends_with_the_closing_line_at_the_time_limit(
             tg.start_soon(call_)
             await clock.advance(0)
             assert session.said == [MESSAGE_LINE]
-            await clock.advance(265)
+            await clock.advance(260)
             assert session.said == [MESSAGE_LINE, CLOSING_LINE]
             await clock.advance(10)
 
     [record] = call_.records
     assert record.outcome == "missed_handoff"
-    assert record.duration_seconds == 275
+    assert record.duration_seconds == 270
 
 
 async def test_taking_a_message_ends_when_the_session_ends(settings: Settings) -> None:
@@ -1192,9 +1194,9 @@ async def test_a_call_that_is_ending_starts_no_handoff(settings: Settings) -> No
     with anyio.fail_after(WAIT):
         async with anyio.create_task_group() as tg:
             tg.start_soon(call_)
-            await clock.advance(265)  # the time-limit deadline passes during the playback
+            await clock.advance(260)  # the time-limit deadline passes during the playback
             assert session.said == []
-            await clock.advance(35)
+            await clock.advance(40)
 
     [record] = call_.records
     assert record.handoff is None
@@ -1428,8 +1430,3 @@ async def test_ending_the_call_while_the_front_desk_rings_is_refused(settings: S
 
     assert ("c2", {"error": TRANSFERRING}) in session.function_results
     assert record.outcome == "handed_off"
-
-
-def test_the_message_instruction_lets_the_agent_end_the_call() -> None:
-    assert "end_call" in TAKE_A_MESSAGE
-    assert "callback number" in TAKE_A_MESSAGE

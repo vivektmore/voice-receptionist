@@ -8,14 +8,16 @@ the page a VoIP token for it. Summary cards reach the page over
 `WS /api/front-desk/events`, and the handoffs nobody answered are listed when it loads.
 
 `FrontDesk.hand_off(call_id, summary)` is the call's handoff: it shows the card and rings the
-front desk into the call with Call Automation's Add Participant, for at most
-`HANDOFF_RING_SECONDS` (Call Automation's own invitation timeout, and the app's clock as a
-backstop that cancels the invitation). When the desk answers, the call has three parties;
-the agent's voice session closes and the app leaves the call, so the caller and the desk
-talk on their own and the app's media stream ends with it. When nobody answers, the ring
+front desk into the call with Call Automation's Add Participant, for `HANDOFF_RING_SECONDS`.
+That is Call Automation's own invitation timeout, and its word decides the ring: an answer in
+the ring's last moment counts even if its callback comes a little later. The app's clock is
+only a backstop for a callback that never comes: it gives up `HANDOFF_RING_GRACE_SECONDS`
+after the ring time and cancels the invitation. When the desk answers, the call has three
+parties; the agent's voice session closes and the app leaves the call, so the caller and the
+desk talk on their own and the app's media stream ends with it. When nobody answers, the ring
 fails or the caller hangs up first, the handoff is stored as missed with its summary, and
 the agent takes a message. A desk that answers just after the ring was given up is taken
-off the call again, because the agent is already taking a message.
+off the call again (once), because the agent is already taking a message.
 
 The page and every route here need the owner's session cookie (see `call_page`). Logs carry
 call ids, reasons and urgency, never what is on a card.
@@ -25,7 +27,7 @@ import functools
 import html
 import logging
 from collections import OrderedDict
-from collections.abc import AsyncIterator, Awaitable, Callable
+from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -45,7 +47,7 @@ from receptionist.acs import CallbackEvent, CallerCredentials
 from receptionist.call import CallRecord, HandoffOutcome, HandoffSink, HandoffSummary
 from receptionist.calling import CallContext, Calling, log_call_event
 from receptionist.clinic import CLINIC_TZ
-from receptionist.config import Settings
+from receptionist.config import HANDOFF_RING_GRACE_SECONDS, Settings
 from receptionist.db import AcsIdentity, Call, HandoffStatus, session_scope
 
 logger = logging.getLogger(__name__)
@@ -69,9 +71,6 @@ REASONS = {
     "service_error": "The voice service failed",
     "time_limit": "The call reached its time limit",
 }
-
-type FinishedHook = Callable[[CallRecord, CallContext], Awaitable[None]]
-
 
 # --- Storage ------------------------------------------------------------------------------
 
@@ -196,6 +195,7 @@ class Ring:
     invitation_id: str | None = None
     invitation_open: bool = False  # Call Automation may still be ringing the desk
     answered: bool | None = None
+    taken_off: bool = False  # the desk answered too late and was taken off the call
     decided: anyio.Event = field(default_factory=anyio.Event)
 
     def decide(self, answered: bool) -> bool:
@@ -215,8 +215,8 @@ class FrontDesk:
         self.store = store
         self.pages = PageFeed()
         self._rings: dict[int, Ring] = {}
-        # Rings given up while Call Automation may still ring: call id -> call connection id.
-        self._given_up: OrderedDict[int, str] = OrderedDict()
+        # Rings given up while Call Automation may still ring, by call id.
+        self._given_up: OrderedDict[int, Ring] = OrderedDict()
         self._identity: str | None = None
         self._identity_lock: anyio.Lock | None = None
 
@@ -301,14 +301,19 @@ class FrontDesk:
             return
         ring.invitation_open = True
         async with anyio.create_task_group() as tasks:
-            tasks.start_soon(self._give_up_after, ring, seconds)
+            tasks.start_soon(self._give_up_after, ring, seconds + HANDOFF_RING_GRACE_SECONDS)
             await ring.decided.wait()
             tasks.cancel_scope.cancel()
 
     async def _give_up_after(self, ring: Ring, seconds: int) -> None:
+        """The backstop: Call Automation reports how the ring went, unless its word is lost."""
         await self._calling.clock.sleep(seconds)
         if ring.decide(False):
-            logger.info("Call %s: nobody at the front desk answered in %s s", ring.call_id, seconds)
+            logger.warning(
+                "Call %s: no word on the front desk's ring after %s s; giving up",
+                ring.call_id,
+                seconds,
+            )
 
     async def _settle(self, ring: Ring) -> None:
         """Take back a ring still going, and store and show how the handoff went."""
@@ -319,7 +324,7 @@ class FrontDesk:
             self.pages.publish({"type": "answered", "callId": ring.call_id})
             return
         if ring.invitation_open and ring.connection_id and ring.invitation_id:
-            _remember(self._given_up, ring.call_id, ring.connection_id)
+            _remember(self._given_up, ring.call_id, ring)
             try:
                 await self._calling.control.cancel_add_participant(
                     ring.connection_id, ring.invitation_id, operation_context=HANDOFF_CONTEXT
@@ -354,54 +359,55 @@ class FrontDesk:
         if event.data.get("operationContext") != HANDOFF_CONTEXT:
             return
         call_id = context.call_id
-        ring = self._rings.get(call_id)
+        # The ring still going, or one given up while Call Automation may still ring.
+        ring = self._rings.get(call_id) or self._given_up.get(call_id)
+        if ring is None:
+            return
         match event.type:
             case "AddParticipantSucceeded":
-                if ring is not None and (ring.decide(True) or ring.answered):
+                ring.invitation_open = False  # the desk took it: nothing is left ringing
+                if ring.decide(True) or ring.answered:
                     return
-                connection = event.call_connection_id or self._given_up.get(call_id)
-                if (ring is not None or call_id in self._given_up) and connection:
-                    await self._take_off_late_answer(call_id, connection)
+                await self._take_off_late_answer(
+                    ring, event.call_connection_id or ring.connection_id
+                )
             case "AddParticipantFailed" | "CancelAddParticipantSucceeded":
-                if ring is not None:
-                    ring.invitation_open = False
-                    ring.decide(False)
+                ring.invitation_open = False
+                ring.decide(False)
                 self._given_up.pop(call_id, None)
             case "CancelAddParticipantFailed":
+                # Kept: the desk may have answered as the ring was taken back.
                 logger.info("Call %s: the front desk's ring could not be taken back", call_id)
             case _:
                 pass
 
-    async def _take_off_late_answer(self, call_id: int, connection: str) -> None:
-        """The desk answered after the ring was given up, while the agent takes a message."""
-        self._given_up.pop(call_id, None)
-        logger.warning("Call %s: the front desk answered too late; taking it off", call_id)
+    async def _take_off_late_answer(self, ring: Ring, connection: str | None) -> None:
+        """The desk answered after the ring was given up, while the agent takes a message:
+        it is taken off once, however often Call Automation says so."""
+        if self._given_up.get(ring.call_id) is ring:
+            del self._given_up[ring.call_id]
+        if ring.taken_off or connection is None:
+            return
+        ring.taken_off = True
+        logger.warning("Call %s: the front desk answered too late; taking it off", ring.call_id)
         try:
             await self._calling.control.remove_participant(
                 connection, await self.identity(), operation_context=HANDOFF_CONTEXT
             )
         except Exception as exc:
             logger.warning(
-                "Call %s: taking the front desk off failed: %s", call_id, type(exc).__name__
+                "Call %s: taking the front desk off failed: %s", ring.call_id, type(exc).__name__
             )
 
-    async def call_finished(self, record: CallRecord) -> None:
-        """A handoff that never reached the desk (the caller hung up before or while it rang,
-        or the call hit its hard stop) is stored as missed, from the call's record."""
+    async def call_finished(self, record: CallRecord, context: CallContext) -> None:
+        """A finish listener (`CallingHooks.finish_listeners`): a handoff that never reached
+        the desk (the caller hung up before or while it rang, or the call hit its hard stop)
+        is stored as missed, from the call's record."""
         if record.handoff is not None and record.outcome != "handed_off":
             await self._missed(record.call_id, record.handoff)
 
-    def then(self, after: FinishedHook) -> FinishedHook:
-        """`CallingHooks.on_call_finished`: `call_finished`, then `after`."""
 
-        async def finished(record: CallRecord, context: CallContext) -> None:
-            await self.call_finished(record)
-            await after(record, context)
-
-        return finished
-
-
-def _remember(items: OrderedDict[int, str], key: int, value: str) -> None:
+def _remember[T](items: OrderedDict[int, T], key: int, value: T) -> None:
     items[key] = value
     while len(items) > REMEMBERED_RINGS:
         items.popitem(last=False)
@@ -534,17 +540,29 @@ async def front_desk_events(websocket: WebSocket) -> None:
         await websocket.accept()
         seconds = desk.settings.handoff_ring_seconds
         for ring in desk.ringing():
-            await websocket.send_json(
-                {
-                    "type": "ringing",
-                    "ringSeconds": seconds,
-                    **card(ring.call_id, ring.started_at, ring.summary),
-                }
-            )
+            opened_mid_ring = {
+                "type": "ringing",
+                "ringSeconds": seconds,
+                **card(ring.call_id, ring.started_at, ring.summary),
+            }
+            if not await _send(websocket, opened_mid_ring):
+                return
         async with anyio.create_task_group() as tasks:
             tasks.start_soon(_until_closed, websocket, tasks.cancel_scope)
             async for event in events:
-                await websocket.send_json(event)
+                if not await _send(websocket, event):
+                    break
+            tasks.cancel_scope.cancel()
+
+
+async def _send(websocket: WebSocket, event: dict[str, Any]) -> bool:
+    """Send an event to the page; False if the page has left."""
+    try:
+        await websocket.send_json(event)
+    except (WebSocketDisconnect, RuntimeError, OSError):
+        logger.debug("A front desk page left while an event was sent to it")
+        return False
+    return True
 
 
 async def _until_closed(websocket: WebSocket, scope: anyio.CancelScope) -> None:

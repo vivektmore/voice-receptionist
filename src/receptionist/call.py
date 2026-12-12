@@ -6,8 +6,9 @@
 - agent audio out: from a small output queue to the caller, paced to real time (at most
   `PLAYBACK_LEAD_SECONDS` ahead), so a caller who starts speaking (barge-in) can still drop
   what is queued; audio of the interrupted response that arrives late is dropped too;
-- the clock: the time-limit handoff `HANDOFF_RING_SECONDS + 15` s before `MAX_CALL_SECONDS`,
-  and a hard stop at it.
+- the clock: the time-limit handoff `HANDOFF_RING_SECONDS + 20` s before `MAX_CALL_SECONDS`
+  (`config.time_limit_margin`: the ring, its grace and 15 s for two lines), and a hard stop
+  at it.
 
 Every `FunctionCall` gets a result, whatever happens (success, a domain error, invalid
 arguments, an unknown tool, an internal error, a handoff), because the session holds the

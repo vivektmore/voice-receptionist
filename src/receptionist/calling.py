@@ -113,6 +113,7 @@ class CallContext:
 
 
 type HandoffProvider = Callable[[CallContext], HandoffSink]
+type FinishedHook = Callable[[CallRecord, CallContext], Awaitable[None]]
 
 
 def no_front_desk(context: CallContext) -> HandoffSink:
@@ -160,8 +161,12 @@ class CallingHooks:
     """What other parts of the app plug into a call; each has a safe default."""
 
     on_handoff: HandoffProvider = no_front_desk
-    # Gets the call's record and, in its context, whether the call was recorded.
-    on_call_finished: Callable[[CallRecord, CallContext], Awaitable[None]] = log_finished_call
+    # Gets the call's record and, in its context, whether the call was recorded. The app's
+    # own hook, free to replace; what other parts need to hear goes in `finish_listeners`.
+    on_call_finished: FinishedHook = log_finished_call
+    # Told of every finished call before `on_call_finished`, each on its own: one that
+    # fails stops neither the others nor the app's hook.
+    finish_listeners: list[FinishedHook] = field(default_factory=list)
     on_recording_ready: Callable[[RecordingReady], Awaitable[None]] = log_recording
     on_call_event: Callable[[CallContext, CallbackEvent], Awaitable[None]] = log_call_event
     voice_session_factory: Callable[[Settings], Awaitable[VoiceSession]] = open_voice_live
@@ -453,7 +458,7 @@ class Calling:
                 logger.warning(
                     "Call %s: no media connection %.0f s after answering; hanging up",
                     active.call_id,
-                    BRIDGE_TIMEOUT_SECONDS,
+                    min(BRIDGE_TIMEOUT_SECONDS, cap),
                 )
                 await self._end(active)
                 return
@@ -566,11 +571,16 @@ class Calling:
                     await self._hang_up(active)
                 await line.close()
         if record is not None:
+            await self._finished(record, active.context())
+
+    async def _finished(self, record: CallRecord, context: CallContext) -> None:
+        """Tell every finish listener, then the app's own hook, that the call is over."""
+        for hook in (*self.hooks.finish_listeners, self.hooks.on_call_finished):
             try:
-                await self.hooks.on_call_finished(record, active.context())
+                await hook(record, context)
             except Exception as exc:
                 logger.error(
-                    "Call %s: finishing the call failed: %s", active.call_id, type(exc).__name__
+                    "Call %s: finishing the call failed: %s", context.call_id, type(exc).__name__
                 )
 
     async def _hang_up(self, active: ActiveCall) -> None:
@@ -594,13 +604,15 @@ class Calling:
         if active.call_connection_id is None or active.over:
             return
         active.over = True
-        with anyio.move_on_after(HANG_UP_TIMEOUT_SECONDS, shield=True):
+        with anyio.move_on_after(HANG_UP_TIMEOUT_SECONDS, shield=True) as scope:
             try:
                 await self.control.leave(active.call_connection_id)
             except Exception as exc:
                 logger.warning(
                     "Call %s: leaving the call failed: %s", active.call_id, type(exc).__name__
                 )
+        if scope.cancelled_caught:
+            logger.warning("Call %s: leaving the call took too long; gave up", active.call_id)
 
     async def claim_media(
         self, call_id: int, token: str, authorization: str | None

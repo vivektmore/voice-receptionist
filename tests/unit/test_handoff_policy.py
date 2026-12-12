@@ -2,6 +2,7 @@
 
 import pytest
 
+from receptionist.config import HANDOFF_RING_GRACE_SECONDS
 from receptionist.errors import PatientNotFound, RuleViolation, SlotUnavailable
 from receptionist.handoff_policy import (
     RELAYED_OUTCOMES,
@@ -47,21 +48,23 @@ def test_session_error_hands_off() -> None:
     assert should_force_handoff(state(session_error=True)) == "service_error"
 
 
-def test_time_limit_hands_off_a_ring_and_fifteen_seconds_before_the_cap() -> None:
-    assert should_force_handoff(state(elapsed_seconds=264.9)) is None
-    assert should_force_handoff(state(elapsed_seconds=265.0)) == "time_limit"
+def test_time_limit_hands_off_a_ring_its_grace_and_fifteen_seconds_before_the_cap() -> None:
+    assert should_force_handoff(state(elapsed_seconds=259.9)) is None
+    assert should_force_handoff(state(elapsed_seconds=260.0)) == "time_limit"
 
 
 def test_a_longer_ring_hands_off_earlier() -> None:
-    assert should_force_handoff(state(elapsed_seconds=244.9, handoff_ring_seconds=40)) is None
-    assert should_force_handoff(state(elapsed_seconds=245, handoff_ring_seconds=40)) == (
+    assert should_force_handoff(state(elapsed_seconds=239.9, handoff_ring_seconds=40)) is None
+    assert should_force_handoff(state(elapsed_seconds=240, handoff_ring_seconds=40)) == (
         "time_limit"
     )
 
 
-def test_the_margin_leaves_room_for_the_ring_and_two_short_lines() -> None:
-    assert time_limit_margin(20) == 35
-    assert time_limit_margin(45) == 60
+def test_the_margin_leaves_room_for_the_longest_ring_and_two_short_lines() -> None:
+    # The ring, the app's grace for Call Automation's word on it, and 15 s for the lines.
+    assert HANDOFF_RING_GRACE_SECONDS == 5
+    assert time_limit_margin(20) == 40
+    assert time_limit_margin(45) == 65
 
 
 def test_service_error_outranks_the_other_reasons() -> None:
@@ -76,7 +79,7 @@ def test_repeated_failure_outranks_the_time_limit() -> None:
     assert should_force_handoff(late) == "repeated_failure"
 
 
-@pytest.mark.parametrize(("max_call_seconds", "deadline"), [(300, 265), (60, 25), (30, 0)])
+@pytest.mark.parametrize(("max_call_seconds", "deadline"), [(300, 260), (60, 20), (30, 0)])
 def test_handoff_deadline_never_goes_below_zero(max_call_seconds: int, deadline: int) -> None:
     assert handoff_deadline(max_call_seconds, handoff_ring_seconds=20) == deadline
 

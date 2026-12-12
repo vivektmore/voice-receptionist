@@ -38,13 +38,14 @@ from receptionist.acs import AcsTokenVerifier
 from receptionist.call import (
     EMERGENCY_LINE,
     MESSAGE_LINE,
+    TRANSFER_LINE,
     CallRecord,
     HandoffSummary,
     TokenUsage,
 )
 from receptionist.call_page import SESSION_COOKIE
 from receptionist.calling import CallContext, Calling
-from receptionist.config import Settings
+from receptionist.config import HANDOFF_RING_GRACE_SECONDS, Settings
 from receptionist.db import AcsIdentity, Call, session_scope
 from receptionist.front_desk import HANDOFF_CONTEXT, FrontDesk, FrontDeskStore
 from receptionist.server import create_app
@@ -61,6 +62,8 @@ NOTICE = (
     "all data is synthetic."
 )
 WAIT = 30  # seconds of real time a test may take before it counts as hung
+# When the app gives up on a ring Call Automation never reported on.
+BACKSTOP = 20 + HANDOFF_RING_GRACE_SECONDS
 SUMMARY = HandoffSummary(
     reason="asked_for_person",
     urgency="routine",
@@ -150,7 +153,8 @@ def make_app(settings: Settings, engine: Engine, keys: CallAutomationKeys, hooks
     calling.control = FakeCallControl()
     calling.identities = FakeIdentities()
     calling.verifier = AcsTokenVerifier(settings.acs_resource_id, keys=keys.find)
-    calling.hooks.on_call_finished = desk_of(app).then(hooks.on_call_finished)
+    # The app's own hook, replaced as a later feature would: the front desk stays wired in.
+    calling.hooks.on_call_finished = hooks.on_call_finished
     calling.hooks.voice_session_factory = hooks.voice_session
     return app
 
@@ -376,7 +380,7 @@ def test_no_answer_in_20s_takes_message_and_marks_missed(
     hooks: Hooks,
 ) -> None:
     hooks.script, hooks.after_message = message_taking_script(ASKED_FOR_PERSON)
-    media, _ = connect_call(owner, calling_settings, keys)
+    media, answer = connect_call(owner, calling_settings, keys)
     fake = control(owner.app)
 
     with (
@@ -389,14 +393,17 @@ def test_no_answer_in_20s_takes_message_and_marks_missed(
         assert ringing["type"] == "ringing"
         eventually(lambda: fake.rings, "the ring")
 
-        advance(owner, clock, 19)
+        advance(owner, clock, 20)
+        # Call Automation decides the miss: the app's own clock is only a backstop.
         assert fake.cancelled_rings == []
         assert hooks.sessions[0].said == []
 
-        advance(owner, clock, 1)
+        call_automation_says(  # the 20 s invitation timed out
+            owner, answer, keys, "AddParticipantFailed", operationContext=HANDOFF_CONTEXT
+        )
 
         missed = receive_until(page, "missed")
-        assert fake.cancelled_rings == [("connection-1", "invitation-1")]
+        assert fake.cancelled_rings == []  # nothing left ringing to take back
         [session] = hooks.sessions
         eventually(lambda: ("c2", {"status": "ending"}) in session.function_results, "goodbye")
         assert session.said == [MESSAGE_LINE]
@@ -556,6 +563,51 @@ def test_a_caller_who_hangs_up_while_the_desk_rings_leaves_a_missed_handoff(
     assert handoff_row(engine) == ("missed", record.handoff.model_dump(mode="json"))  # type: ignore[union-attr]
 
 
+@pytest.mark.parametrize("app_hook", ["replaced", "failing"])
+def test_a_caller_who_hangs_up_during_the_transfer_line_leaves_a_missed_handoff(
+    clock: FakeClock,  # before `owner`: the session cookie is signed on the app's clock
+    owner: TestClient,
+    calling_settings: Settings,
+    engine: Engine,
+    keys: CallAutomationKeys,
+    hooks: Hooks,
+    app_hook: str,
+) -> None:
+    """Through the app's own wiring: the front desk stores the handoff that never rang,
+    whatever became of the app's replaceable `on_call_finished`."""
+
+    async def failing(record: CallRecord, context: CallContext) -> None:
+        raise RuntimeError("the app's hook broke")
+
+    if app_hook == "failing":
+        owner.app.state.calling.hooks.on_call_finished = failing  # type: ignore[attr-defined]
+    hooks.script = [transfer(ASKED_FOR_PERSON)]  # the agent has not spoken: it says the line
+    media, _ = connect_call(owner, calling_settings, keys)
+
+    with owner.websocket_connect(media, headers=keys.header()) as socket:
+        socket.send_text(media_message(FRAME))
+        [session] = hooks.sessions
+        eventually(lambda: session.said, "the transfer line")
+        socket.close()  # the caller hangs up before the line is over
+        # Leaving the block would cancel the socket's handler, which a hang-up does not.
+        eventually(lambda: handoff_row(engine)[0] is not None, "the stored handoff")
+
+    assert session.said == [TRANSFER_LINE]
+    assert control(owner.app).rings == []  # the desk never rang
+    status, summary = handoff_row(engine)
+    assert status == "missed"
+    assert summary is not None
+    assert (summary["reason"], summary["caller_need"]) == (
+        "asked_for_person",
+        "Wants to talk about a bill.",
+    )
+    if app_hook == "replaced":
+        eventually(lambda: hooks.finished, "the app's own hook")
+        [record] = hooks.finished
+        assert record.outcome == "missed_handoff"
+        assert summary == record.handoff.model_dump(mode="json")  # type: ignore[union-attr]
+
+
 def finished_record(outcome: str, handoff: HandoffSummary | None) -> CallRecord:
     return CallRecord(
         call_id=1,
@@ -594,12 +646,66 @@ def test_a_handoff_that_never_reached_the_desk_is_stored_from_the_record(
     answer_browser_call(owner, calling_settings)
     assert owner.portal is not None
 
-    owner.portal.call(desk_of(owner.app).call_finished, finished_record(outcome, handoff))
+    context = CallContext(
+        call_id=1, channel="phone", call_connection_id=None, server_call_id=None, recording="off"
+    )
+
+    owner.portal.call(desk_of(owner.app).call_finished, finished_record(outcome, handoff), context)
 
     status, summary = handoff_row(engine)
     assert status == expected
     if expected is not None:
         assert summary == SUMMARY.model_dump(mode="json")
+
+
+def test_without_word_from_call_automation_the_app_gives_up_after_a_grace(
+    clock: FakeClock,  # before `owner`: the session cookie is signed on the app's clock
+    owner: TestClient,
+    calling_settings: Settings,
+    engine: Engine,
+) -> None:
+    answer_browser_call(owner, calling_settings)
+    as_if_bridged(owner)
+    assert owner.portal is not None
+    outcome = owner.portal.start_task_soon(desk_of(owner.app).hand_off, 1, SUMMARY)
+    eventually(lambda: control(owner.app).rings, "the ring")
+
+    advance(owner, clock, BACKSTOP - 0.1)
+    assert not outcome.done()
+    assert control(owner.app).cancelled_rings == []
+
+    advance(owner, clock, 0.1)
+
+    assert outcome.result(timeout=5) == "missed"
+    assert control(owner.app).cancelled_rings == [("connection-1", "invitation-1")]
+    assert handoff_row(engine)[0] == "missed"
+
+
+@pytest.mark.parametrize("seconds", [19.5, 21.0])
+def test_a_desk_that_answers_at_the_end_of_the_ring_is_answered(
+    clock: FakeClock,  # before `owner`: the session cookie is signed on the app's clock
+    owner: TestClient,
+    calling_settings: Settings,
+    engine: Engine,
+    keys: CallAutomationKeys,
+    seconds: float,
+) -> None:
+    """An answer in the ring's last moments, its callback on time or a little late."""
+    answer = answer_browser_call(owner, calling_settings)
+    as_if_bridged(owner)
+    assert owner.portal is not None
+    outcome = owner.portal.start_task_soon(desk_of(owner.app).hand_off, 1, SUMMARY)
+    eventually(lambda: control(owner.app).rings, "the ring")
+
+    advance(owner, clock, seconds)
+    call_automation_says(
+        owner, answer, keys, "AddParticipantSucceeded", operationContext=HANDOFF_CONTEXT
+    )
+
+    assert outcome.result(timeout=5) == "answered"
+    assert control(owner.app).cancelled_rings == []
+    assert control(owner.app).removed == []
+    assert handoff_row(engine)[0] == "answered"
 
 
 def test_a_front_desk_that_answers_after_the_ring_was_given_up_is_taken_off(
@@ -615,7 +721,7 @@ def test_a_front_desk_that_answers_after_the_ring_was_given_up_is_taken_off(
     outcome = owner.portal.start_task_soon(desk_of(owner.app).hand_off, 1, SUMMARY)
     eventually(lambda: control(owner.app).rings, "the ring")
 
-    advance(owner, clock, 20)
+    advance(owner, clock, BACKSTOP)  # no word from Call Automation: the app gives up
     assert outcome.result(timeout=5) == "missed"
     call_automation_says(
         owner, answer, keys, "CancelAddParticipantFailed", operationContext=HANDOFF_CONTEXT
@@ -720,7 +826,7 @@ def test_a_handoff_that_cannot_be_stored_still_rings_out(
     outcome = owner.portal.start_task_soon(desk.hand_off, 1, SUMMARY)
     eventually(lambda: control(owner.app).rings, "the ring")
 
-    advance(owner, clock, 20)
+    advance(owner, clock, BACKSTOP)
 
     assert outcome.result(timeout=5) == "missed"
     assert "Call 1: stopping the front desk's ring failed: RuntimeError" in caplog.text
@@ -743,7 +849,7 @@ def test_taking_a_late_answer_off_that_fails_is_logged(
     assert owner.portal is not None
     outcome = owner.portal.start_task_soon(desk_of(owner.app).hand_off, 1, SUMMARY)
     eventually(lambda: control(owner.app).rings, "the ring")
-    advance(owner, clock, 20)
+    advance(owner, clock, BACKSTOP)
     outcome.result(timeout=5)
 
     call_automation_says(

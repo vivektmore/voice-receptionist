@@ -616,7 +616,7 @@ async def test_shutting_down_hangs_up_answered_calls_that_never_bridged(
 
 @pytest.mark.anyio
 async def test_the_watchdog_never_waits_past_the_cap_for_the_media_socket(
-    settings: Settings,
+    settings: Settings, caplog: pytest.LogCaptureFixture
 ) -> None:
     calling = answering_calling(settings)
     calling.settings = calling.settings.model_copy(update={"max_call_seconds": 10})
@@ -631,6 +631,7 @@ async def test_the_watchdog_never_waits_past_the_cap_for_the_media_socket(
             await clock.advance(1)
 
             assert hang_ups(calling) == ["connection-1"]
+    assert "Call 1: no media connection 10 s after answering" in caplog.text
 
 
 class BrokenLeave(FakeCallControl):
@@ -659,3 +660,87 @@ async def test_leaving_a_handed_off_call_happens_once_and_a_failure_is_logged(
     assert control.leaves == ["c-7"]
     assert active.over
     assert "Call 7: leaving the call failed: RuntimeError" in caplog.text
+
+
+class HeldLeave(FakeCallControl):
+    """Leaving a call that never returns."""
+
+    async def leave(self, call_connection_id: str) -> None:
+        await anyio.sleep_forever()
+
+
+@pytest.mark.anyio
+async def test_leaving_a_call_that_never_returns_is_given_up_on_and_logged(
+    settings: Settings, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    monkeypatch.setattr("receptionist.calling.HANG_UP_TIMEOUT_SECONDS", 0.01)
+    calling = make_calling(settings)
+    calling.control = HeldLeave()
+    active = ActiveCall(
+        call_id=9, channel="phone", caller_id=None, callback_url="", call_connection_id="c-9"
+    )
+
+    with anyio.fail_after(5):
+        await calling._leave(active)
+
+    assert active.over
+    assert "Call 9: leaving the call took too long; gave up" in caplog.text
+
+
+def finished(call_id: int = 4) -> tuple[CallRecord, CallContext]:
+    record = CallRecord(
+        call_id=call_id,
+        channel="phone",
+        started_at=START,
+        ended_at=START,
+        duration_seconds=1.0,
+        outcome="missed_handoff",
+        handoff=HandoffSummary(reason="asked_for_person", urgency="routine"),
+        transcript=[],
+        latency_ms_p50=None,
+        latency_ms_p95=None,
+        usage=TokenUsage(),
+        cost_usd=None,
+    )
+    context = CallContext(
+        call_id=call_id,
+        channel="phone",
+        call_connection_id="c",
+        server_call_id=None,
+        recording="off",
+    )
+    return record, context
+
+
+@pytest.mark.anyio
+async def test_every_finish_listener_and_the_app_hook_hear_of_a_finished_call(
+    settings: Settings, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A listener that fails stops neither the others nor the app's own hook, which may be
+    replaced without dropping the listeners."""
+    heard: list[str] = []
+
+    async def failing(record: CallRecord, context: CallContext) -> None:
+        heard.append("failing")
+        raise RuntimeError("database down")
+
+    async def listening(record: CallRecord, context: CallContext) -> None:
+        heard.append(f"listener {record.call_id}")
+
+    async def app_hook(record: CallRecord, context: CallContext) -> None:
+        heard.append(f"app {context.call_id}")
+        raise RuntimeError("the app's hook broke")
+
+    calling = make_calling(settings)
+    calling.hooks.finish_listeners.extend([failing, listening])
+    calling.hooks.on_call_finished = app_hook
+
+    with anyio.fail_after(5):
+        await calling._finished(*finished())
+
+    assert heard == ["failing", "listener 4", "app 4"]
+    assert caplog.text.count("Call 4: finishing the call failed: RuntimeError") == 2
+
+
+def test_each_calling_service_has_its_own_finish_listeners() -> None:
+    assert CallingHooks().finish_listeners is not CallingHooks().finish_listeners

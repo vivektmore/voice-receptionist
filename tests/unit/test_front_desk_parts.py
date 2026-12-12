@@ -3,6 +3,7 @@ The handoff end to end is in tests/integration/test_front_desk.py."""
 
 from collections import OrderedDict
 from datetime import UTC, datetime
+from types import SimpleNamespace
 from typing import Any
 
 import anyio
@@ -12,18 +13,20 @@ from starlette.websockets import WebSocketDisconnect
 from fakes.fake_acs import FakeCallControl, FakeIdentities
 from fakes.fake_clock import FakeClock
 from receptionist import front_desk
-from receptionist.acs import AcsTokenVerifier
+from receptionist.acs import AcsTokenVerifier, CallbackEvent
 from receptionist.call import HandoffSummary
-from receptionist.calling import ActiveCall, Calling, CallingHooks
-from receptionist.config import Settings
+from receptionist.calling import ActiveCall, CallContext, Calling, CallingHooks
+from receptionist.config import HANDOFF_RING_GRACE_SECONDS, Settings
 from receptionist.db import HandoffStatus
 from receptionist.front_desk import (
+    HANDOFF_CONTEXT,
     FrontDesk,
     PageFeed,
     Ring,
     _remember,
     _until_closed,
     _when,
+    front_desk_events,
     render_card,
 )
 
@@ -97,12 +100,13 @@ class Marks:
         return True
 
 
-@pytest.mark.anyio
-async def test_a_second_handoff_of_a_call_keeps_its_own_ring(settings: Settings) -> None:
+def make_desk(settings: Settings) -> tuple[FrontDesk, Marks, FakeCallControl, FakeClock]:
+    """A front desk on a calling service with one answered call (1, connection c-1)."""
+    control = FakeCallControl()
     calling = Calling(
         settings=settings,
         hooks=CallingHooks(),
-        control=FakeCallControl(),
+        control=control,
         identities=FakeIdentities(),
         verifier=AcsTokenVerifier(None),
         store=None,  # type: ignore[arg-type]
@@ -116,7 +120,21 @@ async def test_a_second_handoff_of_a_call_keeps_its_own_ring(settings: Settings)
         )
     )
     marks = Marks()
-    desk = FrontDesk(calling, marks)  # type: ignore[arg-type]
+    return FrontDesk(calling, marks), marks, control, clock  # type: ignore[arg-type]
+
+
+CONTEXT = CallContext(
+    call_id=1, channel="phone", call_connection_id="c-1", server_call_id=None, recording="off"
+)
+
+
+def ring_event(kind: str) -> CallbackEvent:
+    return CallbackEvent(kind, "c-1", None, {"operationContext": HANDOFF_CONTEXT})
+
+
+@pytest.mark.anyio
+async def test_a_second_handoff_of_a_call_keeps_its_own_ring(settings: Settings) -> None:
+    desk, marks, _, clock = make_desk(settings)
     summary = HandoffSummary(reason="asked_for_person", urgency="routine")
 
     with anyio.fail_after(5):
@@ -127,8 +145,77 @@ async def test_a_second_handoff_of_a_call_keeps_its_own_ring(settings: Settings)
             tasks.start_soon(desk.hand_off, 1, summary)
             await anyio.wait_all_tasks_blocked()
             second = desk.ringing()
-            await clock.advance(settings.handoff_ring_seconds)
+            await clock.advance(settings.handoff_ring_seconds + HANDOFF_RING_GRACE_SECONDS)
 
     assert first != second
     assert desk.ringing() == []
     assert marks.marked == [(1, "missed"), (1, "missed")]
+
+
+@pytest.mark.anyio
+async def test_an_answer_the_moment_the_ring_is_given_up_is_taken_off_once(
+    settings: Settings,
+) -> None:
+    """The desk answers just as the app gives up, before the handoff has settled: it is
+    taken off once, its ring is not taken back, and nothing is left to take off again."""
+    desk, marks, control, _ = make_desk(settings)
+    summary = HandoffSummary(reason="asked_for_person", urgency="routine")
+
+    with anyio.fail_after(5):
+        async with anyio.create_task_group() as tasks:
+            tasks.start_soon(desk.hand_off, 1, summary)
+            await anyio.wait_all_tasks_blocked()
+            [ring] = desk.ringing()
+            ring.decide(False)  # the backstop gives up
+            await desk.on_call_event(CONTEXT, ring_event("AddParticipantSucceeded"))
+            await desk.on_call_event(CONTEXT, ring_event("AddParticipantSucceeded"))  # again
+        await desk.on_call_event(CONTEXT, ring_event("AddParticipantSucceeded"))  # and later
+
+    assert control.removed == [("c-1", "8:acs:example-resource_desk")]
+    assert control.cancelled_rings == []  # the desk took the ring: nothing left ringing
+    assert marks.marked == [(1, "missed")]
+
+
+class LeavingPage:
+    """An events socket whose page leaves while an event is sent to it."""
+
+    def __init__(self, desk: FrontDesk) -> None:
+        self.app = SimpleNamespace(state=SimpleNamespace(front_desk=desk))
+        self.headers: dict[str, str] = {}
+        self.accepted = anyio.Event()
+        self.sent: list[dict[str, Any]] = []
+
+    async def accept(self) -> None:
+        self.accepted.set()
+
+    async def send_json(self, event: dict[str, Any]) -> None:
+        self.sent.append(event)
+        raise WebSocketDisconnect(1001)
+
+    async def receive(self) -> dict[str, Any]:
+        await anyio.sleep_forever()
+        raise AssertionError("unreachable")
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("while_sending", ["a ringing card", "a later event"])
+async def test_a_page_that_leaves_while_it_is_sent_an_event_ends_cleanly(
+    settings: Settings, monkeypatch: pytest.MonkeyPatch, while_sending: str
+) -> None:
+    monkeypatch.setattr(front_desk.call_page, "is_owner", lambda request: True)
+    desk, _, _, _ = make_desk(settings)
+    summary = HandoffSummary(reason="asked_for_person", urgency="routine")
+    if while_sending == "a ringing card":
+        desk._rings[1] = Ring(1, summary, AT)
+    page = LeavingPage(desk)
+
+    with anyio.fail_after(5):
+        async with anyio.create_task_group() as tasks:
+            tasks.start_soon(front_desk_events, page)
+            await page.accepted.wait()
+            await anyio.wait_all_tasks_blocked()
+            desk.pages.publish({"type": "answered", "callId": 1})
+
+    assert len(page.sent) == 1
+    desk.pages.publish({"type": "answered", "callId": 1})  # the page is gone from the feed
+    assert len(page.sent) == 1

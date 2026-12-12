@@ -9,8 +9,12 @@ from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 from receptionist.phone_numbers import to_e164
 
 MAX_CALL_SECONDS_CAP = 300
-# The time-limit handoff starts the front desk's ring time plus this many seconds before the
-# end of the call: room to say the transfer line first and, if nobody answers, a closing line.
+# Call Automation's own invitation timeout (the ring time) decides that the front desk did not
+# answer. The app gives up on its own only this long after it, in case that word never comes.
+HANDOFF_RING_GRACE_SECONDS = 5
+# The time-limit handoff starts the longest a ring can take (the ring time and its grace) plus
+# this many seconds before the end of the call: room to say the transfer line first and, if
+# nobody answers, a closing line.
 TIME_LIMIT_SLACK_SECONDS = 15
 # The access key guards the app and the tokens derived from it, so it must be hard to guess.
 MIN_ACCESS_KEY_LENGTH = 32
@@ -18,7 +22,7 @@ MIN_ACCESS_KEY_LENGTH = 32
 
 def time_limit_margin(handoff_ring_seconds: int) -> int:
     """How long before the end of the call the time-limit handoff starts."""
-    return handoff_ring_seconds + TIME_LIMIT_SLACK_SECONDS
+    return handoff_ring_seconds + HANDOFF_RING_GRACE_SECONDS + TIME_LIMIT_SLACK_SECONDS
 
 
 class Settings(BaseSettings):
@@ -92,8 +96,9 @@ class Settings(BaseSettings):
         if ring_seconds is not None and value <= time_limit_margin(ring_seconds):
             raise ValueError(
                 f"must be more than {time_limit_margin(ring_seconds)} s: the time-limit "
-                f"handoff starts HANDOFF_RING_SECONDS + {TIME_LIMIT_SLACK_SECONDS} s before "
-                "the end of the call"
+                f"handoff starts HANDOFF_RING_SECONDS + "
+                f"{HANDOFF_RING_GRACE_SECONDS + TIME_LIMIT_SLACK_SECONDS} s before the end of "
+                "the call"
             )
         return value
 

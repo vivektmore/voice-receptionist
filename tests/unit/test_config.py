@@ -69,7 +69,7 @@ def test_max_call_seconds_cannot_exceed_five_minutes(full_env: pytest.MonkeyPatc
 
 
 @pytest.mark.parametrize(
-    ("max_call_seconds", "ring_seconds"), [("35", "20"), ("20", "20"), ("60", "45")]
+    ("max_call_seconds", "ring_seconds"), [("40", "20"), ("20", "20"), ("65", "45")]
 )
 def test_max_call_seconds_must_leave_room_for_the_time_limit_handoff(
     full_env: pytest.MonkeyPatch, max_call_seconds: str, ring_seconds: str
@@ -88,9 +88,9 @@ def test_max_call_seconds_must_leave_room_for_the_time_limit_handoff(
 def test_the_shortest_call_that_fits_the_time_limit_handoff(
     full_env: pytest.MonkeyPatch,
 ) -> None:
-    full_env.setenv("MAX_CALL_SECONDS", "36")
+    full_env.setenv("MAX_CALL_SECONDS", "41")
 
-    assert load_settings().max_call_seconds == 36
+    assert load_settings().max_call_seconds == 41
 
 
 def test_an_invalid_ring_time_is_reported_on_its_own(full_env: pytest.MonkeyPatch) -> None:
