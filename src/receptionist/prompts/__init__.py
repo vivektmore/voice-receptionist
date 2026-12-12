@@ -20,6 +20,7 @@ def render_system_prompt(clinic: ClinicConfig, today: date | None = None) -> str
         files("receptionist").joinpath("prompts/system.md").read_text(encoding="utf-8")
     )
     return template.substitute(
+        clinic_name=clinic.name,
         today=_long_date(today),
         hours=_hours(clinic),
         accepted_plans="\n".join(f"- {plan}" for plan in clinic.accepted_plans),

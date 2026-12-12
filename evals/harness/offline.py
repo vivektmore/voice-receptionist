@@ -296,6 +296,8 @@ async def run_offline(scenario: Scenario, engine: Engine) -> ScenarioResult:
         tools=tools,
         clock=clock,
         on_barge_in=on_barge_in,
+        greeting=None,
+        silence_seconds=None,
     )
     records = []
     done = anyio.Event()

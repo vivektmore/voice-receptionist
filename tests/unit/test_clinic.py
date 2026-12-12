@@ -6,6 +6,7 @@ from pydantic import ValidationError
 
 from receptionist.clinic import (
     ACCEPTED_PLANS,
+    CLINIC_NAME,
     HOLIDAYS,
     OPENING_HOURS,
     Weekday,
@@ -14,6 +15,7 @@ from receptionist.clinic import (
 )
 
 VALID_CONFIG = """
+name: Test Clinic
 hours:
   monday: {opens: "08:00", closes: "17:00"}
   tuesday: {opens: "08:00", closes: "17:00"}
@@ -39,6 +41,11 @@ def test_opening_hours_are_weekdays_with_short_friday() -> None:
         Weekday.SATURDAY: None,
         Weekday.SUNDAY: None,
     } == OPENING_HOURS
+
+
+def test_the_clinic_is_named_in_its_config() -> None:
+    assert CLINIC_NAME == "Swanvik Dental Studio"
+    assert parse_clinic(VALID_CONFIG).name == "Test Clinic"
 
 
 def test_six_distinct_accepted_plans() -> None:

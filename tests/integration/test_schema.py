@@ -205,3 +205,35 @@ def test_call_stores_transcript_cost_and_handoff(engine: Engine) -> None:
     assert str(stored.cost_usd) == "0.4210"
     assert stored.handoff_status == "missed"
     assert stored.ended_at is None
+
+
+def test_a_call_may_end_with_a_silent_caller(engine: Engine) -> None:
+    with session_scope(engine) as session:
+        session.add(Call(channel="phone", started_at=START, outcome="caller_silent"))
+
+    with session_scope(engine) as session:
+        assert session.scalars(select(Call.outcome)).one() == "caller_silent"
+
+
+def test_call_outcome_outside_allowed_values_is_rejected(engine: Engine) -> None:
+    with pytest.raises(IntegrityError), session_scope(engine) as session:
+        session.add(Call(channel="phone", started_at=START, outcome="hung_up"))  # type: ignore[arg-type]
+
+
+def test_downgrading_past_the_silent_caller_outcome_keeps_its_calls_as_completed(
+    engine: Engine, alembic_cfg: Config
+) -> None:
+    with session_scope(engine) as session:
+        session.add(Call(channel="phone", started_at=START, outcome="caller_silent"))
+
+    try:
+        command.downgrade(alembic_cfg, "0003")
+        with session_scope(engine) as session:
+            assert session.scalars(select(Call.outcome)).one() == "completed"
+        with pytest.raises(IntegrityError), session_scope(engine) as session:
+            session.add(Call(channel="phone", started_at=START, outcome="caller_silent"))
+    finally:
+        command.upgrade(alembic_cfg, "head")
+
+    with session_scope(engine) as session:
+        session.add(Call(channel="phone", started_at=START, outcome="caller_silent"))

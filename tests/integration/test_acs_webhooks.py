@@ -44,8 +44,9 @@ from fakes.fake_acs import (
 from fakes.fake_clock import FakeClock
 from fakes.fake_voice_session import FakeVoiceSession
 from receptionist.acs import AcsTokenVerifier, RecordingReady
-from receptionist.call import CallRecord, HandoffOutcome, HandoffSummary
+from receptionist.call import CallRecord, HandoffOutcome, HandoffSummary, greeting_line
 from receptionist.calling import BRIDGE_TIMEOUT_SECONDS, CallContext, Calling
+from receptionist.clinic import CLINIC_NAME
 from receptionist.config import Settings
 from receptionist.db import Call, session_scope
 from receptionist.media_bridge import HANG_UP_GRACE_SECONDS
@@ -522,6 +523,8 @@ def test_the_media_socket_bridges_caller_and_agent_audio(
     }
     [session] = hooks.sessions
     assert session.audio_sent == [bytes(960), FRAME]  # the turn detector needs the silence
+    # The call opens with the greeting, which says the call is recorded, because it is.
+    assert session.said == [greeting_line(CLINIC_NAME, recorded=True)]
     assert session.closed
     [record] = hooks.finished
     assert (record.call_id, record.channel, record.outcome) == (1, "browser", "completed")
@@ -843,6 +846,8 @@ def test_a_recording_that_fails_to_start_does_not_end_the_call(
             socket.receive_text()
     [context] = hooks.finished_contexts  # the call went on, marked as not recorded
     assert context.recording == "failed"
+    [session] = hooks.sessions
+    assert session.said == [greeting_line(CLINIC_NAME, recorded=False)]
 
 
 def test_failures_after_the_call_are_logged_not_raised(

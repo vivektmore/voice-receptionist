@@ -33,7 +33,9 @@ ProviderRole = Literal["dentist", "hygienist"]
 AppointmentTypeCode = Literal["cleaning", "checkup", "emergency_exam"]
 AppointmentStatus = Literal["booked", "cancelled"]
 CallChannel = Literal["browser", "phone"]
-CallOutcome = Literal["completed", "handed_off", "missed_handoff", "time_limit", "error"]
+CallOutcome = Literal[
+    "completed", "handed_off", "missed_handoff", "time_limit", "caller_silent", "error"
+]
 # Why a call that never reached its end in the orchestrator ended (its outcome is "error").
 OutcomeDetail = Literal["never_connected", "voice_unavailable", "failed"]
 HandoffStatus = Literal["answered", "missed"]

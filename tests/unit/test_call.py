@@ -14,6 +14,9 @@ from receptionist.call import (
     CLOSING_LINE,
     EMERGENCY_LINE,
     MESSAGE_LINE,
+    REPROMPT_LINE,
+    SILENCE_CLOSING_LINE,
+    SILENCE_REPROMPT_SECONDS,
     TAKE_A_MESSAGE,
     TRANSFER_LINE,
     TRANSFERRING,
@@ -25,6 +28,7 @@ from receptionist.call import (
     SystemClock,
     TokenUsage,
     call_cost,
+    greeting_line,
     note_unpriced_calls,
     percentile,
 )
@@ -184,7 +188,13 @@ def make(
     settings: Settings,
     tools: ScriptedTools | None = None,
     clock: FakeClock | None = None,
+    *,
+    greeting: str | None = None,
+    silence_seconds: float | None = None,
+    on_barge_in: Callable[[], Awaitable[None]] | None = None,
 ) -> CallOrchestrator:
+    """An orchestrator for a test. Without `greeting` it opens with no line, and without
+    `silence_seconds` it never re-prompts, so a test sees only what it is about."""
     return CallOrchestrator(
         session,
         settings,
@@ -192,6 +202,9 @@ def make(
         channel="browser",
         tools=tools or ScriptedTools(),
         clock=clock or FakeClock(),
+        on_barge_in=on_barge_in,
+        greeting=greeting,
+        silence_seconds=silence_seconds,
     )
 
 
@@ -288,7 +301,13 @@ async def test_a_tool_that_raises_still_gets_a_result(settings: Settings) -> Non
 
     session = FakeVoiceSession([call("c1", "check_availability", AVAILABILITY)])
     orchestrator = CallOrchestrator(
-        session, settings, call_id=CALL_ID, channel="phone", tools=broken, clock=FakeClock()
+        session,
+        settings,
+        call_id=CALL_ID,
+        channel="phone",
+        tools=broken,
+        clock=FakeClock(),
+        greeting=None,
     )
 
     record = await run_call(orchestrator, FrontDesk(session))
@@ -971,6 +990,7 @@ async def test_a_barge_in_over_the_agent_is_reported_to_the_call_line(
         tools=ScriptedTools(),
         clock=FakeClock(),
         on_barge_in=stop_audio,
+        greeting=None,
     )
     with caplog.at_level(logging.WARNING):
         record = await run_call(orchestrator, FrontDesk(session))
@@ -1458,3 +1478,310 @@ def test_a_records_latency_percentiles_come_from_its_timed_turns(
 
     assert (record.latency_ms_p50, record.latency_ms_p95) == expected
     assert "latency_ms_p50" not in CallRecord.model_fields
+
+
+# --- The greeting and a silent caller -----------------------------------------------------
+
+GREETING = "Thanks for calling. How can I help you today?"
+TENTH_OF_A_SECOND = ONE_SECOND // 10
+
+
+def echo(text: str, audio: bytes = bytes(TENTH_OF_A_SECOND)) -> list[VoiceEvent]:
+    """The service playing a line the call said: its response, its audio and its words."""
+    return [ResponseStarted(), AudioOut(audio), AgentTranscript(text)]
+
+
+def caller_turn(text: str, reply: str) -> list[VoiceEvent]:
+    """The caller says something and the model answers it."""
+    return [
+        SpeechStarted(),
+        UserTranscript(text, final=True),
+        *echo(reply),
+    ]
+
+
+class SaidBeforeEvents(FakeVoiceSession):
+    """Notes what the call had said by the time it first read the session's events."""
+
+    said_before_events: list[str] | None = None
+
+    async def events(self) -> AsyncIterator[VoiceEvent]:
+        self.said_before_events = list(self.said)
+        async for event in super().events():
+            yield event
+
+
+def test_the_greeting_names_the_clinic_and_says_whether_the_call_is_recorded() -> None:
+    assert greeting_line("Swanvik Dental Studio", recorded=False) == (
+        "Thanks for calling Swanvik Dental Studio. I'm the clinic's virtual assistant. "
+        "How can I help you today?"
+    )
+    assert greeting_line("Swanvik Dental Studio", recorded=True) == (
+        "Thanks for calling Swanvik Dental Studio. I'm the clinic's virtual assistant, and "
+        "this call is recorded. How can I help you today?"
+    )
+
+
+async def test_the_call_opens_with_the_greeting_before_the_caller_speaks(
+    settings: Settings,
+) -> None:
+    session = SaidBeforeEvents(
+        [*echo(GREETING), *caller_turn("Hi, I need a cleaning.", "Of course.")]
+    )
+
+    record = await run_call(make(session, settings, greeting=GREETING), FrontDesk(session))
+
+    assert session.said_before_events == [GREETING]
+    assert session.responses == [GREETING]
+    assert session.conflicts == []
+    assert [(turn.speaker, turn.text) for turn in record.transcript] == [
+        ("agent", GREETING),
+        ("caller", "Hi, I need a cleaning."),
+        ("agent", "Of course."),
+    ]
+
+
+async def test_without_a_greeting_the_call_says_nothing_first(settings: Settings) -> None:
+    session = FakeVoiceSession(caller_turn("Hello?", "Hello, how can I help?"))
+
+    await run_call(make(session, settings, greeting=None), FrontDesk(session))
+
+    assert session.said == []
+
+
+async def test_the_caller_can_cut_the_greeting_off(settings: Settings) -> None:
+    clock = FakeClock()
+    first_played = anyio.Event()
+    chunks = [bytes([n]) * ONE_SECOND for n in (1, 2, 3)]
+    session = Script(
+        [
+            ResponseStarted(),
+            *(AudioOut(chunk) for chunk in chunks),
+            SpeechStarted(),
+            AudioOut(b"late"),  # of the greeting, sent before the service heard the caller
+            UserTranscript("Sorry, I need to cancel.", final=True),
+            ResponseStarted(),
+            AudioOut(b"reply"),
+        ]
+    )
+    session.wait_before = {0: session.spoken(GREETING), 4: first_played}
+    stops: list[int] = []
+
+    async def stop_audio() -> None:
+        stops.append(len(stops))
+
+    speaker = Speaker(on_play=first_played)
+    orchestrator = make(session, settings, clock=clock, greeting=GREETING, on_barge_in=stop_audio)
+    call_ = Timed(orchestrator, FrontDesk(session), speaker=speaker)
+
+    with anyio.fail_after(WAIT):
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(call_)
+            await clock.advance(0)
+            await clock.advance(1)
+
+    assert session.said == [GREETING]
+    assert stops == [0]
+    assert speaker.played == [chunks[0], b"reply"]
+    assert call_.records[0].outcome == "completed"
+
+
+async def test_a_silent_caller_is_asked_once_then_the_call_ends(settings: Settings) -> None:
+    clock = FakeClock()
+    session = Script(
+        [*echo(GREETING), *echo(REPROMPT_LINE), *echo(SILENCE_CLOSING_LINE)], hang=True
+    )
+    session.wait_before = {
+        0: session.spoken(GREETING),
+        3: session.spoken(REPROMPT_LINE),
+        6: session.spoken(SILENCE_CLOSING_LINE),
+    }
+    desk = FrontDesk(session)
+    orchestrator = make(
+        session,
+        settings,
+        clock=clock,
+        greeting=GREETING,
+        silence_seconds=SILENCE_REPROMPT_SECONDS,
+    )
+    call_ = Timed(orchestrator, desk)
+
+    with anyio.fail_after(WAIT):
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(call_)
+            await clock.advance(0)
+            # The greeting's 0.1 s of audio plays, then the silence is timed.
+            await clock.advance(SILENCE_REPROMPT_SECONDS - 0.5)
+            assert session.said == [GREETING]
+            await clock.advance(1)
+            assert session.said == [GREETING, REPROMPT_LINE]
+            await clock.advance(SILENCE_REPROMPT_SECONDS - 0.5)
+            assert session.said == [GREETING, REPROMPT_LINE]
+            await clock.advance(1)
+            assert session.said == [GREETING, REPROMPT_LINE, SILENCE_CLOSING_LINE]
+            await clock.advance(1)
+
+    [record] = call_.records
+    assert record.outcome == "caller_silent"
+    assert record.handoff is None
+    assert desk.summaries == []  # nobody at the front desk is rung for a silent line
+    assert record.transcript[-1].text == SILENCE_CLOSING_LINE
+    assert session.conflicts == []
+    assert session.closed
+
+
+async def test_caller_speech_restarts_the_silence_and_a_later_silence_is_asked_again(
+    settings: Settings,
+) -> None:
+    clock = FakeClock()
+    first_words, second_words = anyio.Event(), anyio.Event()
+    session = Script(
+        [
+            *echo(GREETING),
+            *caller_turn("Hello? Sorry, one moment.", "Take your time."),
+            *echo(REPROMPT_LINE),
+            *caller_turn("Yes, I'm here.", "Great. How can I help?"),
+        ],
+        hang=True,
+    )
+    session.wait_before = {
+        0: session.spoken(GREETING),
+        3: first_words,
+        8: session.spoken(REPROMPT_LINE),
+        11: second_words,
+    }
+    orchestrator = make(
+        session,
+        settings,
+        clock=clock,
+        greeting=GREETING,
+        silence_seconds=SILENCE_REPROMPT_SECONDS,
+    )
+    call_ = Timed(orchestrator, FrontDesk(session))
+
+    with anyio.fail_after(WAIT):
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(call_)
+            await clock.advance(0)
+            await clock.advance(7)
+            first_words.set()  # at 7 s, just before the re-prompt was due
+            await clock.advance(0)
+            await clock.advance(7.5)
+            assert session.said == [GREETING]
+            await clock.advance(1)
+            assert session.said == [GREETING, REPROMPT_LINE]
+            second_words.set()  # the caller answers the re-prompt
+            await clock.advance(0)
+            await clock.advance(SILENCE_REPROMPT_SECONDS + 1)
+            # A new silence: asked again, not ended.
+            assert session.said == [GREETING, REPROMPT_LINE, REPROMPT_LINE]
+            tg.cancel_scope.cancel()
+
+    assert session.conflicts == []
+
+
+async def test_no_re_prompt_while_the_agent_is_still_talking(settings: Settings) -> None:
+    clock = FakeClock()
+    long_reply = bytes(ONE_SECOND * 20)
+    session = Script([*caller_turn("Hi.", "x")[:3], AudioOut(long_reply)], hang=True)
+    orchestrator = make(session, settings, clock=clock, silence_seconds=SILENCE_REPROMPT_SECONDS)
+    call_ = Timed(orchestrator, FrontDesk(session))
+
+    with anyio.fail_after(WAIT):
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(call_)
+            await clock.advance(0)
+            await clock.advance(60)  # the response never finishes: no transcript comes
+            assert session.said == []
+            tg.cancel_scope.cancel()
+
+
+async def test_silence_is_timed_from_the_end_of_the_agents_audio(settings: Settings) -> None:
+    clock = FakeClock()
+    session = Script(
+        [*echo("A long answer.", audio=bytes(ONE_SECOND * 20)), *echo(REPROMPT_LINE)], hang=True
+    )
+    session.wait_before = {3: session.spoken(REPROMPT_LINE)}
+    orchestrator = make(session, settings, clock=clock, silence_seconds=SILENCE_REPROMPT_SECONDS)
+    call_ = Timed(orchestrator, FrontDesk(session))
+
+    with anyio.fail_after(WAIT):
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(call_)
+            await clock.advance(0)
+            # At 19.9 s the last of the answer has been handed to the line, 0.1 s before it
+            # ends: the silence counts from its end, at 20 s.
+            await clock.advance(19.9)
+            await clock.advance(SILENCE_REPROMPT_SECONDS + 0.05)
+            assert session.said == []
+            await clock.advance(0.1)
+            assert session.said == [REPROMPT_LINE]
+            tg.cancel_scope.cancel()
+
+
+async def test_no_re_prompt_while_a_tool_runs(settings: Settings) -> None:
+    clock = FakeClock()
+    release = anyio.Event()
+
+    async def slow_tool(call_id: int, name: str, arguments: dict[str, Any]) -> ToolReply:
+        await release.wait()
+        return ToolReply({"slots": []})
+
+    session = Script([*echo(GREETING), call("c1", "check_availability", AVAILABILITY)], hang=True)
+    session.wait_before = {0: session.spoken(GREETING)}
+    orchestrator = CallOrchestrator(
+        session,
+        settings,
+        call_id=CALL_ID,
+        channel="phone",
+        tools=slow_tool,
+        clock=clock,
+        greeting=GREETING,
+        silence_seconds=SILENCE_REPROMPT_SECONDS,
+    )
+    call_ = Timed(orchestrator, FrontDesk(session))
+
+    with anyio.fail_after(WAIT):
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(call_)
+            await clock.advance(0)
+            await clock.advance(30)
+            assert session.said == [GREETING]
+            release.set()
+            await clock.advance(0)
+            # The result asked for a response, which has not started: still not silence.
+            await clock.advance(30)
+            assert session.said == [GREETING]
+            tg.cancel_scope.cancel()
+
+
+async def test_no_re_prompt_once_a_handoff_is_under_way(settings: Settings) -> None:
+    clock = FakeClock()
+    never = anyio.Event()
+    session = Script(
+        [
+            *echo(GREETING),
+            *caller_turn("Can I talk to a person?", "Sure, connecting you now."),
+            call("t1", "transfer_to_front_desk", ASKED_FOR_PERSON),
+        ],
+        hang=True,
+    )
+    session.wait_before = {0: session.spoken(GREETING)}
+    desk = FrontDesk(session, ring=never.wait)  # the desk keeps ringing
+    orchestrator = make(
+        session,
+        settings,
+        clock=clock,
+        greeting=GREETING,
+        silence_seconds=SILENCE_REPROMPT_SECONDS,
+    )
+    call_ = Timed(orchestrator, desk)
+
+    with anyio.fail_after(WAIT):
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(call_)
+            await clock.advance(0)
+            await clock.advance(40)
+            assert session.said == [GREETING]
+            assert [summary.reason for summary in desk.summaries] == ["asked_for_person"]
+            tg.cancel_scope.cancel()

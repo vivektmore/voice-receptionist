@@ -37,6 +37,7 @@ OUTCOMES = {
     "handed_off": "Handed off",
     "missed_handoff": "Missed handoff",
     "time_limit": "Time limit",
+    "caller_silent": "Caller silent",
     "error": "Error",
 }
 OUTCOME_DETAILS = {

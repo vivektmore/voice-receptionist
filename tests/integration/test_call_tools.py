@@ -118,6 +118,7 @@ async def test_orchestrator_runs_clinic_tools_with_its_call_id(
         channel="browser",
         tools=clinic_tools(engine, settings),
         clock=FakeClock(),
+        greeting=None,
     )
     handoffs: list[HandoffSummary] = []
 

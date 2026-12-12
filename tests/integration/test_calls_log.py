@@ -11,7 +11,7 @@ import time
 from collections.abc import AsyncIterator, Callable, Iterator
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
-from typing import Any
+from typing import Any, get_args
 
 import anyio
 import pytest
@@ -50,8 +50,9 @@ from receptionist.calling import (
     Calling,
 )
 from receptionist.calls_log import CallsLog
+from receptionist.calls_page import OUTCOMES
 from receptionist.config import Settings
-from receptionist.db import Call, session_scope
+from receptionist.db import Call, CallOutcome, session_scope
 from receptionist.log_setup import JsonFormatter
 from receptionist.recordings import recording_key
 from receptionist.server import create_app
@@ -500,6 +501,21 @@ def test_the_calls_page_lists_each_call_with_its_metrics(
     assert '<a href="/calls/1">Mon, Jan 4 2027, 9:00 AM</a>' in finished
     for cell in ("Browser", "Missed handoff", "0:42", "500 / 1200 ms", "$0.0123", "Missed"):
         assert f">{cell}<" in finished, cell
+
+
+def test_a_silent_callers_call_is_saved_and_listed_as_such(
+    clock: FakeClock, owner: TestClient, calling_settings: Settings, engine: Engine
+) -> None:
+    answer_browser_call(owner, calling_settings)
+    finish(owner, a_record(outcome="caller_silent"))
+
+    assert call_row(engine).outcome == "caller_silent"
+    finished = owner.get("/calls").text.split("<tbody>", 1)[1]
+    assert ">Caller silent<" in finished
+
+
+def test_every_call_outcome_has_a_label() -> None:
+    assert set(OUTCOMES) == set(get_args(CallOutcome))
 
 
 def test_a_call_shows_its_transcript_escaped(

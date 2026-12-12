@@ -83,7 +83,9 @@ from receptionist.call import (
     SystemClock,
     ToolInvoker,
     clinic_tools,
+    greeting_line,
 )
+from receptionist.clinic import CLINIC_NAME
 from receptionist.config import Settings, load_settings
 from receptionist.db import Call, CallChannel, OutcomeDetail, session_scope
 from receptionist.media_bridge import CallLine, TranscriptFeeds, TranscriptTap, run_call
@@ -107,6 +109,10 @@ FINISH_TIMEOUT_SECONDS = 10.0
 # Whether the call is being recorded: "off" (no storage set), "pending" (until
 # `CallConnected`), "started", or "failed" (it was meant to be recorded and is not).
 type RecordingStatus = Literal["off", "pending", "started", "failed"]
+# The statuses under which the greeting tells the caller the call is recorded. A pending
+# recording counts: it starts as the call connects, and if it then fails, the caller was
+# told of a recording that did not happen, never the other way round.
+ANNOUNCED_RECORDING: frozenset[RecordingStatus] = frozenset({"pending", "started"})
 
 
 # --- Hooks --------------------------------------------------------------------------------
@@ -644,6 +650,9 @@ class Calling:
                 tools=self.tools,
                 clock=self.clock,
                 on_barge_in=line.stop_audio,
+                greeting=greeting_line(
+                    CLINIC_NAME, recorded=active.recording in ANNOUNCED_RECORDING
+                ),
             )
             record = await run_call(line, orchestrator, self.hooks.on_handoff(active.context()))
             if not line.caller_left and record.outcome != "handed_off":

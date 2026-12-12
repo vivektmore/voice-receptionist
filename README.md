@@ -15,6 +15,8 @@ a written summary when it should not carry on alone. Built on Azure.
   person, a task that keeps failing, a service error, or a call near its 5-minute cap. If
   nobody answers, it takes a message and the front desk sees the missed call with its
   summary.
+- **Greets every caller** with the clinic's name, says it is a virtual assistant and, when
+  the call is recorded, that it is.
 - **Lets the caller interrupt** mid-sentence: it stops talking and listens.
 - **Records every call** with its transcript and response latency (and its cost, when
   prices are set), on a calls page behind the owner's access key.
@@ -65,6 +67,7 @@ conversations are described in [evals/README.md](evals/README.md). To place a re
 | The call nears its 5-minute cap | A handoff starts early enough to fit the front desk's ring; the call is cut at the cap in any case. |
 | Nobody answers at the front desk within 20 seconds | The agent takes a message (name, callback number, reason), telling an urgent caller about 911 first; the handoff is listed as missed with its summary. |
 | The caller hangs up while the front desk rings | The handoff is stored as missed with its summary. |
+| The caller says nothing | After 8 seconds of silence the agent asks "Are you still there?"; after another 8 it says goodbye and ends the call, recorded as "caller silent". The front desk is not rung. |
 | The caller says no, or is unsure, at a read-back | Nothing changes: a move or cancellation needs the confirm token from the read-back and a second call. |
 | A move or cancellation less than 24 hours ahead | Refused by the booking rules; the agent tells the caller. |
 | The call's audio connection never opens | The app hangs up after 15 seconds and records the call as "never connected". |

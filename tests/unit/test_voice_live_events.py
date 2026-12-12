@@ -13,10 +13,12 @@ from receptionist.voice_session import (
     AgentTranscript,
     AudioOut,
     FunctionCall,
+    ResponseDone,
     ResponseStarted,
     ServerEventParser,
     SessionError,
     SpeechStarted,
+    SpeechStopped,
     TurnLatency,
     Usage,
     UserTranscript,
@@ -170,7 +172,7 @@ def test_turn_latency_runs_from_end_of_speech_to_first_audio(parser: ServerEvent
     stopped = {"type": "input_audio_buffer.speech_stopped", "audio_end_ms": 900, "item_id": "i"}
 
     assert parser.feed(started, now=10.0) == [SpeechStarted()]
-    assert parser.feed(stopped, now=11.0) == []
+    assert parser.feed(stopped, now=11.0) == [SpeechStopped()]
     assert parser.feed(_audio_delta(b"\x00"), now=11.6421) == [
         TurnLatency(ms=642),
         AudioOut(b"\x00"),
@@ -188,7 +190,7 @@ def test_speech_resuming_restarts_the_latency_clock(parser: ServerEventParser) -
     assert parser.feed(_audio_delta(b"\x00"), now=2.5)[0] == TurnLatency(ms=500)
 
 
-def test_response_done_yields_completed_function_calls_then_usage(
+def test_response_done_yields_its_end_then_completed_function_calls_then_usage(
     parser: ServerEventParser,
 ) -> None:
     event = _response_done(
@@ -202,6 +204,7 @@ def test_response_done_yields_completed_function_calls_then_usage(
     )
 
     assert parser.feed(event, now=1.0) == [
+        ResponseDone(),
         FunctionCall(call_id="call_1", name="find_patient", arguments={"full_name": "Ann Lee"}),
         Usage(input_audio_tokens=7, output_audio_tokens=20, text_tokens=60),
     ]
@@ -214,7 +217,8 @@ def test_cancelled_response_runs_no_function_calls(parser: ServerEventParser) ->
     )
 
     assert parser.feed(event, now=1.0) == [
-        Usage(input_audio_tokens=7, output_audio_tokens=20, text_tokens=60)
+        ResponseDone(),
+        Usage(input_audio_tokens=7, output_audio_tokens=20, text_tokens=60),
     ]
 
 
@@ -224,7 +228,7 @@ def test_unreadable_function_arguments_become_empty(
 ) -> None:
     event = _response_done([_function_call_item("call_1", "find_patient", arguments, "completed")])
 
-    assert parser.feed(event, now=1.0)[0] == FunctionCall(
+    assert parser.feed(event, now=1.0)[1] == FunctionCall(
         call_id="call_1", name="find_patient", arguments={}
     )
 
@@ -233,7 +237,7 @@ def test_function_call_without_a_status_counts_as_completed(parser: ServerEventP
     item = _function_call_item("call_1", "find_patient", "{}", "completed")
     del item["status"]
 
-    assert parser.feed(_response_done([item]), now=1.0)[0] == FunctionCall(
+    assert parser.feed(_response_done([item]), now=1.0)[1] == FunctionCall(
         call_id="call_1", name="find_patient", arguments={}
     )
 
@@ -248,7 +252,8 @@ def test_function_call_without_an_id_or_name_is_a_session_error(
 
     events = parser.feed(_response_done([broken, valid]), now=1.0)
 
-    assert events[:2] == [
+    assert events[:3] == [
+        ResponseDone(),
         SessionError("Voice Live sent a function call without a call_id or name."),
         FunctionCall(call_id="call_2", name="find_patient", arguments={}),
     ]
@@ -258,7 +263,7 @@ def test_function_call_without_an_id_or_name_is_a_session_error(
 def test_response_without_usage_reports_none(parser: ServerEventParser) -> None:
     event = {"type": "response.done", "response": {"status": "completed", "output": []}}
 
-    assert parser.feed(event, now=1.0) == []
+    assert parser.feed(event, now=1.0) == [ResponseDone()]
 
 
 def test_failed_response_is_a_session_error(parser: ServerEventParser) -> None:
@@ -268,13 +273,13 @@ def test_failed_response_is_a_session_error(parser: ServerEventParser) -> None:
         status_details={"type": "failed", "error": {"code": "x", "message": "Model overloaded"}},
     )
 
-    assert parser.feed(event, now=1.0)[0] == SessionError("Model overloaded")
+    assert parser.feed(event, now=1.0)[:2] == [ResponseDone(), SessionError("Model overloaded")]
 
 
 def test_failed_response_without_details_still_errors(parser: ServerEventParser) -> None:
     event = {"type": "response.done", "response": {"status": "failed"}}
 
-    assert parser.feed(event, now=1.0) == [SessionError("The response failed.")]
+    assert parser.feed(event, now=1.0) == [ResponseDone(), SessionError("The response failed.")]
 
 
 def test_error_event_is_a_session_error(parser: ServerEventParser) -> None:

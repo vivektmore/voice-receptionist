@@ -1,6 +1,11 @@
 """One call: the caller's audio, the voice session and the clinic tools, tied together.
 
-`CallOrchestrator.run` runs four tasks in one task group, plus the call's own course:
+The call opens with a fixed greeting (`greeting_line`: the clinic's name, that the caller
+is talking to its virtual assistant and, when it is recorded, that the call is recorded),
+said as soon as the media connects, before the caller speaks; the caller can talk over it
+like any agent audio.
+
+`CallOrchestrator.run` runs these tasks in one task group, plus the call's own course:
 - caller audio in: from the caller's connection to the voice session;
 - session events: tool calls, transcripts, timings, usage and errors;
 - agent audio out: from a small output queue to the caller, paced to real time (at most
@@ -8,7 +13,8 @@
   what is queued; audio of the interrupted response that arrives late is dropped too;
 - the clock: the time-limit handoff `HANDOFF_RING_SECONDS + 20` s before `MAX_CALL_SECONDS`
   (`config.time_limit_margin`: the ring, its grace and 15 s for two lines), and a hard stop
-  at it.
+  at it;
+- the silence watch (below), unless it is turned off.
 
 Every `FunctionCall` gets a result, whatever happens (success, a domain error, invalid
 arguments, an unknown tool, an internal error, a handoff), because the session holds the
@@ -23,6 +29,13 @@ model already spoke to the caller), and the summary goes to the front desk while
 still up and under the time cap. If the desk answers, the voice session is closed. If nobody
 answers, the agent says so and takes a short message (name, callback number, reason), after
 telling an urgent caller about 911 first; near the time cap it says a closing line instead.
+
+A silent caller: once the agent's audio has played out, no response is running, no tool
+call is being answered, the caller is not speaking and no handoff is under way, the call
+waits `SILENCE_REPROMPT_SECONDS` for the caller. If nothing happens, the agent asks
+`REPROMPT_LINE` once; after another such silence it says `SILENCE_CLOSING_LINE` and the call
+ends with the outcome `caller_silent`, without ringing the front desk. Anything the caller
+says starts the count again, and a later silence is asked about again.
 
 The agent ends the call itself by calling `end_call` once it has said goodbye (after a
 message, or when the caller is done); the call then ends when its last words have played.
@@ -73,9 +86,11 @@ from receptionist.voice_session import (
     AgentTranscript,
     AudioOut,
     FunctionCall,
+    ResponseDone,
     ResponseStarted,
     SessionError,
     SpeechStarted,
+    SpeechStopped,
     TransferRequest,
     TurnLatency,
     Usage,
@@ -96,6 +111,12 @@ MESSAGE_LINE = (
 CLOSING_LINE = (
     "I'm sorry, nobody at the front desk can take your call right now, and this call has "
     "reached its time limit. Please call us again later. Thank you for calling, goodbye."
+)
+# A silent caller is asked once whether they are still there, then the call ends.
+SILENCE_REPROMPT_SECONDS = 8.0
+REPROMPT_LINE = "Are you still there?"
+SILENCE_CLOSING_LINE = (
+    "I'm sorry, I can't hear you, so I'll end the call now. Please call us again. Goodbye."
 )
 # How long to wait for a line to be heard back before going on anyway.
 LINE_TIMEOUT_SECONDS = 10.0
@@ -247,6 +268,15 @@ def call_cost(usage: TokenUsage, settings: Settings) -> Decimal | None:
     return total.quantize(COST_QUANTUM, rounding=ROUND_HALF_UP)
 
 
+def greeting_line(clinic_name: str, *, recorded: bool) -> str:
+    """The line every call opens with; it says the call is recorded only when it is."""
+    recording = ", and this call is recorded" if recorded else ""
+    return (
+        f"Thanks for calling {clinic_name}. I'm the clinic's virtual assistant{recording}. "
+        "How can I help you today?"
+    )
+
+
 @functools.cache
 def note_unpriced_calls() -> None:
     """Say once per process that calls are not priced."""
@@ -364,10 +394,17 @@ class CallOrchestrator:
         tools: ToolInvoker,
         clock: Clock | None = None,
         on_barge_in: Callable[[], Awaitable[None]] | None = None,
+        greeting: str | None,
+        silence_seconds: float | None = SILENCE_REPROMPT_SECONDS,
     ) -> None:
         """`on_barge_in` is called when the caller starts speaking over the agent, to drop
-        agent audio the call line itself still holds."""
+        agent audio the call line itself still holds. `greeting` is the line the call opens
+        with (`greeting_line`; None: the call opens with none). `silence_seconds` is how long
+        a silence lasts before the caller is asked whether they are still there (None: never
+        asked, and never hung up on for silence)."""
         self._session = session
+        self._greeting = greeting
+        self._silence_seconds = silence_seconds
         self._on_barge_in = on_barge_in
         self._settings = settings
         self._call_id = call_id
@@ -385,11 +422,20 @@ class CallOrchestrator:
         self._end_requested = False  # the agent said goodbye and called `end_call`
         self._out_of_time = False  # past the time-limit handoff deadline
         self._upload_failed = False
+        self._caller_silent = False  # ended after the caller stayed silent
+        # What the silence watch follows: a response running or asked for, the caller
+        # speaking, a tool call being answered, and a count of everything either side did.
+        self._responding = False
+        self._caller_speaking = False
+        self._answering = 0
+        self._caller_turns = 0  # times the caller started speaking
+        self._activity = 0
         self._line: list[str] = []  # the words of the line the agent is saying, if any
         self._line_heard = False
         # Agent audio.
         self._output = OutputQueue()
         self._played = anyio.Event()
+        self._playback_ends = 0.0  # monotonic time at which the audio forwarded so far ends
         self._muted = False  # after a barge-in, until the next response starts
         self._agent_spoke = False  # agent audio since the caller last started speaking
         # What the call has seen.
@@ -455,6 +501,8 @@ class CallOrchestrator:
             outcome = self._handoff_outcome
         elif hard_stopped:
             outcome = "time_limit"
+        elif self._caller_silent:
+            outcome = "caller_silent"
         elif self._handoff_reason is not None:
             outcome = "missed_handoff"  # the caller hung up before anyone answered
         else:
@@ -514,6 +562,8 @@ class CallOrchestrator:
                 task_group.start_soon(self._consume_events)
                 task_group.start_soon(self._play, audio_out)
                 task_group.start_soon(self._watch_the_clock, deadline)
+                if self._silence_seconds is not None:
+                    task_group.start_soon(self._watch_silence, self._silence_seconds)
                 # Cancelled when the caller hangs up: nothing is left to say or play.
                 with self._conduct_scope:
                     await self._conduct(on_handoff)
@@ -523,11 +573,21 @@ class CallOrchestrator:
         return deadline.cancelled_caught
 
     async def _conduct(self, on_handoff: HandoffSink) -> None:
-        """The call's course: talk until the session ends, the agent ends the call or a
-        handoff is decided."""
+        """The call's course: greet, then talk until the session ends, the agent ends the
+        call, the caller stays silent or a handoff is decided."""
+        if self._greeting is not None:
+            await self._say(self._greeting)
         await self._wait_until(
-            lambda: self._session_over or self._end_requested or self._handoff_reason is not None
+            lambda: (
+                self._session_over
+                or self._end_requested
+                or self._caller_silent
+                or self._handoff_reason is not None
+            )
         )
+        if self._caller_silent:
+            await self._speak(SILENCE_CLOSING_LINE)
+            return
         if self._handoff_reason is None:
             self._settled = True
             return
@@ -601,6 +661,7 @@ class CallOrchestrator:
                 break
             played_until = max(played_until, self._clock.monotonic())
             played_until += len(chunk) / PCM16_BYTES_PER_SECOND
+            self._playback_ends = played_until
             await audio_out(chunk)
         self._played.set()
 
@@ -619,6 +680,9 @@ class CallOrchestrator:
         deadline.cancel()
 
     async def _handle(self, event: VoiceEvent) -> None:
+        if not isinstance(event, TurnLatency | Usage):
+            self._activity += 1
+            self._notify()
         match event:
             case AudioOut(pcm16=pcm16):
                 if self._muted:
@@ -627,6 +691,9 @@ class CallOrchestrator:
                     self._output.put(pcm16)
                     self._agent_spoke = True
             case SpeechStarted():
+                self._caller_turns += 1
+                self._caller_speaking = True
+                self._responding = False  # the caller cut the running response off
                 self._muted = True
                 interrupted = self._agent_spoke
                 self._agent_spoke = False
@@ -635,13 +702,21 @@ class CallOrchestrator:
                     logger.debug("Call %s: barge-in dropped %d chunks", self._call_id, dropped)
                 if interrupted and self._on_barge_in is not None:
                     await self._stop_line_audio(self._on_barge_in)
+            case SpeechStopped():
+                self._caller_speaking = False
             case ResponseStarted():
+                self._responding = True
+                self._caller_speaking = False
                 self._muted = False
+            case ResponseDone():
+                self._responding = False
             case UserTranscript(text=text, final=True):
+                self._caller_speaking = False
                 self._turn("caller", text)
             case UserTranscript():
                 pass  # partial: the final transcript follows
             case AgentTranscript(text=text):
+                self._responding = False  # the transcript comes at the response's end
                 self._turn("agent", text)
                 if self._line and _words(text) == self._line:
                     self._line_heard = True
@@ -655,7 +730,15 @@ class CallOrchestrator:
                 logger.error("Call %s: the voice service reported an error", self._call_id)
                 self._service_failed()
             case FunctionCall():
-                await self._answer(event)
+                # A function call comes at its response's end; until it is answered, the
+                # call is not silent, whatever the caller does.
+                self._responding = False
+                self._answering += 1
+                try:
+                    await self._answer(event)
+                finally:
+                    self._answering -= 1
+                    self._notify()
 
     async def _stop_line_audio(self, stop: Callable[[], Awaitable[None]]) -> None:
         try:
@@ -702,6 +785,8 @@ class CallOrchestrator:
         must not talk over the transfer line or start another response."""
         try:
             await self._session.send_function_result(call_id, output, respond=respond)
+            if respond:
+                self._responding = True
         except Exception as exc:
             logger.error(
                 "Call %s: sending a tool result failed: %s", self._call_id, type(exc).__name__
@@ -828,6 +913,8 @@ class CallOrchestrator:
         except Exception as exc:
             logger.error("Call %s: a line could not be said: %s", self._call_id, type(exc).__name__)
             return False
+        self._responding = True
+        self._notify()
         return True
 
     async def _speak(self, text: str) -> None:
@@ -846,6 +933,65 @@ class CallOrchestrator:
         await self._clock.sleep(LINE_TIMEOUT_SECONDS)
         logger.warning("Call %s: a line was not heard back in time", self._call_id)
         scope.cancel()
+
+    # --- A silent caller ------------------------------------------------------------------
+
+    def _quiet(self) -> bool:
+        """Nobody is talking and nothing is under way: the line is silent, waiting for the
+        caller. Agent audio still playing is waited out separately."""
+        return not (
+            self._responding
+            or self._caller_speaking
+            or self._answering
+            or self._end_requested
+            or self._session_over
+            or self._settled
+            or self._handoff_reason is not None
+        )
+
+    async def _watch_silence(self, seconds: float) -> None:
+        """Ask a silent caller once whether they are still there; end the call after a
+        second silence. It stays idle once the call is ending or a handoff is decided, and
+        is cancelled with the call."""
+        asked_at: int | None = None  # how many turns the caller had begun when asked
+        while True:
+            await self._wait_until(self._quiet)
+            await self._output.drained()
+            if not self._quiet():
+                continue
+            if not await self._stays_quiet(seconds):
+                continue
+            if asked_at != self._caller_turns:
+                asked_at = self._caller_turns
+                logger.info("Call %s: the caller is silent; asking again", self._call_id)
+                if not await self._say(REPROMPT_LINE):
+                    return
+                continue
+            logger.info("Call %s: the caller stayed silent; ending the call", self._call_id)
+            self._settled = True  # no handoff can start now
+            self._caller_silent = True
+            self._expect(SILENCE_CLOSING_LINE)
+            self._notify()
+            return
+
+    async def _stays_quiet(self, seconds: float) -> bool:
+        """True if the line stays quiet, with nothing said on either side, for `seconds`
+        after the agent's audio has finished playing."""
+        activity = self._activity
+        elapsed = False
+        async with anyio.create_task_group() as task_group:
+
+            async def alarm() -> None:
+                nonlocal elapsed
+                playing = max(0.0, self._playback_ends - self._clock.monotonic())
+                await self._clock.sleep(playing + seconds)
+                elapsed = True
+                task_group.cancel_scope.cancel()
+
+            task_group.start_soon(alarm)
+            await self._wait_until(lambda: self._activity != activity or not self._quiet())
+            task_group.cancel_scope.cancel()
+        return elapsed and self._activity == activity and self._quiet()
 
     # --- Waiting and cleanup --------------------------------------------------------------
 

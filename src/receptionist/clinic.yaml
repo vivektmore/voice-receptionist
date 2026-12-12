@@ -1,5 +1,7 @@
 # Swanvik Dental Studio (fictional): opening hours, accepted insurance plans and closures.
 # Times are local clinic time (America/New_York), on the half hour.
+name: Swanvik Dental Studio
+
 hours:
   monday: {opens: "08:00", closes: "17:00"}
   tuesday: {opens: "08:00", closes: "17:00"}

@@ -9,6 +9,7 @@ from receptionist.prompts import render_system_prompt
 TODAY = date(2026, 12, 11)
 
 SMALL_CLINIC = """
+name: Small Smiles
 hours:
   monday: {opens: "09:00", closes: "12:30"}
   tuesday: null
@@ -50,6 +51,8 @@ def test_prompt_is_built_from_the_given_config() -> None:
     assert "- Saturday: 10:00 AM to 1:00 PM" in prompt
     assert "- Plan A\n- Plan B" in prompt
     assert "Swanvik Dental PPO" not in prompt
+    assert "receptionist for Small Smiles" in prompt
+    assert "Swanvik" not in prompt
     assert "- Monday, December 14, 2026: Staff Training Day" in prompt
     # Only closures in the coming weeks are listed.
     assert "Far Future Day" not in prompt
@@ -69,7 +72,13 @@ def test_prompt_has_no_user_text_injection_points() -> None:
         files("receptionist").joinpath("prompts/system.md").read_text(encoding="utf-8")
     )
     assert template.is_valid()
-    assert set(template.get_identifiers()) == {"today", "hours", "accepted_plans", "closures"}
+    assert set(template.get_identifiers()) == {
+        "clinic_name",
+        "today",
+        "hours",
+        "accepted_plans",
+        "closures",
+    }
 
     prompt = render_system_prompt(load_clinic(), today=TODAY)
     assert "$" not in prompt
@@ -95,6 +104,13 @@ def test_prompt_states_the_rules_the_tools_rely_on() -> None:
         "end_call",
     ):
         assert phrase in prompt
+
+
+def test_prompt_says_the_call_has_already_been_greeted() -> None:
+    prompt = render_system_prompt(load_clinic(), today=TODAY)
+
+    assert "The call has already greeted the caller" in prompt
+    assert "do not greet them again" in prompt
 
 
 def test_prompt_defaults_to_today_in_clinic_time() -> None:

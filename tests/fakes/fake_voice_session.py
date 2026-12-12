@@ -3,8 +3,8 @@
 It also models the one rule of the service that the call depends on: one response runs at a
 time, and a request for another while one runs is rejected. A test can read `conflicts`:
 - a scripted `ResponseStarted` starts a response (the service's own, from turn detection);
-- the first `FunctionCall` of a run of calls, or an `AgentTranscript`, ends the running
-  response (both come at its end), and a `SpeechStarted` cancels it (barge-in);
+- the first `FunctionCall` of a run of calls, an `AgentTranscript` or a `ResponseDone` ends
+  the running response (all come at its end), and a `SpeechStarted` cancels it (barge-in);
 - `send_function_result(..., respond=True)` starts a model response once every call of the
   last run is answered, as the adapter does; `say()` cancels a running response first.
 """
@@ -15,6 +15,7 @@ from typing import Any
 from receptionist.voice_session import (
     AgentTranscript,
     FunctionCall,
+    ResponseDone,
     ResponseStarted,
     SpeechStarted,
     VoiceEvent,
@@ -64,7 +65,7 @@ class FakeVoiceSession:
                 self.response_active = False
             case ResponseStarted():
                 self.response_active = True
-            case AgentTranscript() | SpeechStarted():
+            case AgentTranscript() | ResponseDone() | SpeechStarted():
                 self.response_active = False
             case _:
                 pass

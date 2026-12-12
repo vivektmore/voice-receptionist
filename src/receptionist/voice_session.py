@@ -97,9 +97,21 @@ class SpeechStarted:
 
 
 @dataclass(frozen=True, slots=True)
+class SpeechStopped:
+    """The caller stopped speaking."""
+
+
+@dataclass(frozen=True, slots=True)
 class ResponseStarted:
     """The agent started a new response. Audio after a barge-in that comes before the next
     `ResponseStarted` belongs to the response the caller interrupted."""
+
+
+@dataclass(frozen=True, slots=True)
+class ResponseDone:
+    """A response ended (completed, cancelled or failed). It comes before the function
+    calls and usage that the same response produced, so a response asked for by answering
+    those calls is never taken for the one that ended."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -131,7 +143,9 @@ type VoiceEvent = (
     | UserTranscript
     | AgentTranscript
     | SpeechStarted
+    | SpeechStopped
     | ResponseStarted
+    | ResponseDone
     | TurnLatency
     | Usage
     | SessionError
@@ -306,7 +320,7 @@ class ServerEventParser:
                 return [SpeechStarted()]
             case "input_audio_buffer.speech_stopped":
                 self._speech_stopped_at = now
-                return []
+                return [SpeechStopped()]
             case "response.created":
                 return [ResponseStarted()]
             case "conversation.item.input_audio_transcription.delta":
@@ -371,7 +385,7 @@ class ResponseTracker:
 
 
 def _response_done(response: Mapping[str, Any]) -> list[VoiceEvent]:
-    events: list[VoiceEvent] = []
+    events: list[VoiceEvent] = [ResponseDone()]
     status = response.get("status")
     if status == "failed":
         error = (response.get("status_details") or {}).get("error") or {}

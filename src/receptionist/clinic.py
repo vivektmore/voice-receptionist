@@ -1,4 +1,5 @@
-"""Clinic facts the agent may state: opening hours, accepted insurance plans and holidays.
+"""Clinic facts the agent may state: its name, opening hours, accepted insurance plans and
+holidays.
 
 The values live in `clinic.yaml` (shipped with the package) and are validated on import.
 """
@@ -58,6 +59,7 @@ class WeeklyHours(_Frozen):
 
 
 class ClinicConfig(_Frozen):
+    name: str = Field(min_length=1)
     hours: WeeklyHours
     accepted_plans: list[str] = Field(min_length=1)
     holidays: dict[date, str] = {}
@@ -87,6 +89,7 @@ OPENING_HOURS: dict[Weekday, tuple[time, time] | None] = {
     else None
     for day in Weekday
 }
+CLINIC_NAME: str = _CLINIC.name
 ACCEPTED_PLANS: list[str] = list(_CLINIC.accepted_plans)
 HOLIDAYS: dict[date, str] = dict(_CLINIC.holidays)
 

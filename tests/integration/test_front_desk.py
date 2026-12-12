@@ -42,9 +42,11 @@ from receptionist.call import (
     CallRecord,
     HandoffSummary,
     TokenUsage,
+    greeting_line,
 )
 from receptionist.call_page import SESSION_COOKIE
 from receptionist.calling import CallContext, Calling
+from receptionist.clinic import CLINIC_NAME
 from receptionist.config import HANDOFF_RING_GRACE_SECONDS, Settings
 from receptionist.db import AcsIdentity, Call, session_scope
 from receptionist.front_desk import HANDOFF_CONTEXT, FrontDesk, FrontDeskStore
@@ -79,6 +81,9 @@ ASKED_FOR_PERSON = {
     "urgency": "routine",
 }
 EMERGENCY = {"reason": "emergency", "summary": "Swollen jaw since today.", "urgency": "urgent"}
+
+# Recording is off in these tests, so the greeting does not mention it.
+GREETING = greeting_line(CLINIC_NAME, recorded=False)
 
 
 # --- Fixtures -----------------------------------------------------------------------------
@@ -396,7 +401,7 @@ def test_no_answer_in_20s_takes_message_and_marks_missed(
         advance(owner, clock, 20)
         # Call Automation decides the miss: the app's own clock is only a backstop.
         assert fake.cancelled_rings == []
-        assert hooks.sessions[0].said == []
+        assert hooks.sessions[0].said == [GREETING]
 
         call_automation_says(  # the 20 s invitation timed out
             owner, answer, keys, "AddParticipantFailed", operationContext=HANDOFF_CONTEXT
@@ -406,7 +411,7 @@ def test_no_answer_in_20s_takes_message_and_marks_missed(
         assert fake.cancelled_rings == []  # nothing left ringing to take back
         [session] = hooks.sessions
         eventually(lambda: ("c2", {"status": "ending"}) in session.function_results, "goodbye")
-        assert session.said == [MESSAGE_LINE]
+        assert session.said == [GREETING, MESSAGE_LINE]
         advance(owner, clock, 1)  # the goodbye plays out before the call is hung up
         eventually(lambda: fake.hang_ups, "the hang-up")
         with pytest.raises(WebSocketDisconnect):
@@ -513,7 +518,7 @@ def test_emergency_handoff_says_911_line(
         )
 
         [session] = hooks.sessions
-        eventually(lambda: session.said, "the agent's line")
+        eventually(lambda: session.said[1:], "the agent's line")
         socket.close()  # the caller hangs up after hearing it
         # Leaving the block would cancel the socket's handler, which a hang-up does not.
         eventually(lambda: hooks.finished, "the finished call")
@@ -521,7 +526,7 @@ def test_emergency_handoff_says_911_line(
     assert EMERGENCY_LINE == (
         "If this is severe, please call 911 or go to the nearest emergency room."
     )
-    assert session.said == [f"{EMERGENCY_LINE} {MESSAGE_LINE}"]
+    assert session.said == [GREETING, f"{EMERGENCY_LINE} {MESSAGE_LINE}"]
     assert control(owner.app).cancelled_rings == []  # Call Automation already gave up
     assert hooks.finished[0].outcome == "missed_handoff"
     status, summary = handoff_row(engine)
@@ -587,12 +592,12 @@ def test_a_caller_who_hangs_up_during_the_transfer_line_leaves_a_missed_handoff(
     with owner.websocket_connect(media, headers=keys.header()) as socket:
         socket.send_text(media_message(FRAME))
         [session] = hooks.sessions
-        eventually(lambda: session.said, "the transfer line")
+        eventually(lambda: session.said[1:], "the transfer line")
         socket.close()  # the caller hangs up before the line is over
         # Leaving the block would cancel the socket's handler, which a hang-up does not.
         eventually(lambda: handoff_row(engine)[0] is not None, "the stored handoff")
 
-    assert session.said == [TRANSFER_LINE]
+    assert session.said == [GREETING, TRANSFER_LINE]
     assert control(owner.app).rings == []  # the desk never rang
     status, summary = handoff_row(engine)
     assert status == "missed"

@@ -269,7 +269,13 @@ async def run_live(scenario: Scenario, engine: Engine, settings: Settings) -> Li
     except VoiceLiveUnavailable:
         return LiveRow(scenario.name, passed=False, failures=["Voice Live could not be reached"])
     orchestrator = CallOrchestrator(
-        session, settings, call_id=call_id, channel="browser", tools=clinic_tools(engine, settings)
+        session,
+        settings,
+        call_id=call_id,
+        channel="browser",
+        tools=clinic_tools(engine, settings),
+        greeting=None,
+        silence_seconds=None,
     )
     hang_up = anyio.Event()
     finished = anyio.Event()
