@@ -6,18 +6,29 @@ Storage are faked at their boundaries; the database is real."""
 import faulthandler
 import json
 import logging
+import threading
 import time
-from collections.abc import Callable, Iterator
+from collections.abc import AsyncIterator, Callable, Iterator
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from typing import Any
 
+import anyio
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from sqlalchemy import Engine
+from starlette.websockets import WebSocketDisconnect, WebSocketState
 
-from fakes.acs_events import acs_user, answer_browser_call, event_grid_url, incoming_call
+from fakes.acs_events import (
+    FRAME,
+    acs_user,
+    answer_browser_call,
+    connect_call,
+    event_grid_url,
+    incoming_call,
+    media_message,
+)
 from fakes.fake_acs import (
     AGENT_ID,
     CALLER_ID,
@@ -28,7 +39,8 @@ from fakes.fake_acs import (
 )
 from fakes.fake_clock import START, FakeClock
 from fakes.fake_recordings import FakeRecordingStore
-from receptionist.acs import AcsTokenVerifier
+from fakes.fake_voice_session import FakeVoiceSession
+from receptionist.acs import AcsTokenVerifier, RecordingReady
 from receptionist.call import CallRecord, HandoffSummary, TokenUsage, TranscriptTurn
 from receptionist.calling import (
     BRIDGE_TIMEOUT_SECONDS,
@@ -43,6 +55,7 @@ from receptionist.db import Call, session_scope
 from receptionist.log_setup import JsonFormatter
 from receptionist.recordings import recording_key
 from receptionist.server import create_app
+from receptionist.voice_session import AudioOut, VoiceEvent
 
 WAIT = 30  # seconds of real time a test may take before it counts as hung
 STORAGE = "https://recordings.example.com"  # a placeholder: never a real account
@@ -164,8 +177,6 @@ def a_record(
         outcome=outcome,  # type: ignore[arg-type]
         handoff=handoff,
         transcript=TRANSCRIPT if transcript is None else transcript,
-        latency_ms_p50=None,
-        latency_ms_p95=None,
         usage=TokenUsage(input_audio_tokens=1500, output_audio_tokens=2100, text_tokens=640),
         cost_usd=cost,
         turn_latencies_ms=latencies,
@@ -215,13 +226,15 @@ def call_lines(caplog: pytest.LogCaptureFixture) -> list[dict[str, Any]]:
     ]
 
 
-def recording_event(call_id_hint: str = "server-call-1") -> list[dict[str, Any]]:
+def recording_event(
+    call_id_hint: str = "server-call-1", recording_id: str = "recording-1"
+) -> list[dict[str, Any]]:
     return [
         {
             "id": "recording-event-1",
             "topic": "/subscriptions/example",
             "subject": (
-                f"/recording/call/call-1/serverCallId/{call_id_hint}/recordingId/recording-1"
+                f"/recording/call/call-1/serverCallId/{call_id_hint}/recordingId/{recording_id}"
             ),
             "eventType": "Microsoft.Communication.RecordingFileStatusUpdated",
             "eventTime": "2027-01-04T14:05:00Z",
@@ -256,6 +269,46 @@ def connected(client: TestClient, settings: Settings) -> None:
     active = calling.calls.get(1)
     assert active is not None
     active.bridged = True  # the watchdog leaves it alone while the test drives it
+
+
+class Copies:
+    """A recording event is acknowledged at once and its recording copied in the background:
+    this lets a test wait, without polling, until a number of copies have ended."""
+
+    def __init__(self, client: TestClient) -> None:
+        calling: Calling = client.app.state.calling  # type: ignore[attr-defined]
+        self._hook = calling.hooks.on_recording_ready
+        calling.hooks.on_recording_ready = self._copy
+        self._ended = 0
+        self._changed = threading.Condition()
+
+    async def _copy(self, recording: RecordingReady) -> None:
+        try:
+            await self._hook(recording)
+        finally:
+            with self._changed:
+                self._ended += 1
+                self._changed.notify_all()
+
+    def wait(self, count: int = 1) -> None:
+        with self._changed:
+            assert self._changed.wait_for(lambda: self._ended >= count, timeout=5), (
+                f"{self._ended} of {count} copies ended"
+            )
+
+
+def post_recording(client: TestClient, settings: Settings, copies: Copies, **event: str) -> None:
+    """Deliver a recording event, as Event Grid does, and wait for its copy to end."""
+    before = copies._ended
+    response = client.post(event_grid_url(settings), json=recording_event(**event))
+    assert response.status_code == 200
+    copies.wait(before + 1)
+
+
+def a_gate(client: TestClient) -> anyio.Event:
+    """An event on the app's own loop, for the fake store to wait on."""
+    assert client.portal is not None
+    return client.portal.call(anyio.Event)
 
 
 def eventually(condition: Callable[[], object], what: str) -> None:
@@ -326,9 +379,8 @@ def test_recording_url_stored_on_status_event(
     acs(owner).recording_files[CONTENT] = MP3
     caplog.set_level(logging.DEBUG)
 
-    response = owner.post(event_grid_url(calling_settings), json=recording_event())
+    post_recording(owner, calling_settings, Copies(owner))
 
-    assert response.status_code == 200
     key = recording_key(1, "recording-1")
     assert key.startswith("calls/1/")
     assert key.endswith(".mp3")
@@ -346,6 +398,7 @@ def test_recording_url_stored_on_status_event(
     audio = owner.get("/calls/1/recording")
     assert audio.status_code == 200
     assert audio.headers["content-type"] == "audio/mpeg"
+    assert audio.headers["content-length"] == str(len(b"".join(MP3)))
     assert audio.content == b"".join(MP3)
     detail = owner.get("/calls/1")
     assert '<audio controls preload="none" src="/calls/1/recording">' in detail.text
@@ -579,7 +632,7 @@ def test_a_recording_that_cannot_be_copied_is_marked_not_stored(
     acs(owner).recording_files[CONTENT] = MP3
     store.fail_with = RuntimeError("storage refused")
 
-    assert owner.post(event_grid_url(calling_settings), json=recording_event()).status_code == 200
+    post_recording(owner, calling_settings, Copies(owner))
 
     row = call_row(engine)
     assert (row.recording_status, row.recording_key) == ("not_stored", None)
@@ -602,7 +655,7 @@ def test_a_failed_delete_at_call_automation_keeps_the_copy(
     acs(client).recording_files[CONTENT] = MP3
     acs(client).delete_recording = failing_delete  # type: ignore[method-assign]
 
-    assert client.post(event_grid_url(calling_settings), json=recording_event()).status_code == 200
+    post_recording(client, calling_settings, Copies(client))
 
     assert call_row(engine).recording_status == "stored"
     assert "deleting the recording from Call Automation failed: RuntimeError" in caplog.text
@@ -618,12 +671,11 @@ def test_without_recording_storage_a_recording_is_not_stored(
 
     with TestClient(app, base_url="https://testserver") as client:
         connected(client, calling_settings)
-        response = client.post(event_grid_url(calling_settings), json=recording_event())
+        post_recording(client, calling_settings, Copies(client))
         key = calling_settings.access_key.get_secret_value()
         assert client.get(f"/calls?key={key}").status_code == 200
         assert client.get("/calls/1/recording").status_code == 404
 
-    assert response.status_code == 200
     assert call_row(engine).recording_status == "not_stored"
     assert "Call 1: recording not stored: no recording storage is set" in caplog.text
     assert app.state.calling.control.downloaded == []
@@ -635,23 +687,25 @@ def test_a_recording_without_an_audio_file_is_not_stored(
     connected(client, calling_settings)
     event = recording_event()
     event[0]["data"]["recordingStorageInfo"]["recordingChunks"][0].pop("contentLocation")
+    copies = Copies(client)
 
     assert client.post(event_grid_url(calling_settings), json=event).status_code == 200
+    copies.wait()
 
     assert call_row(engine).recording_status == "not_stored"
 
 
-def test_a_recording_of_a_call_this_process_did_not_answer_is_left_alone(
+def test_a_recording_of_a_call_that_is_not_ours_is_left_alone(
     client: TestClient,
     calling_settings: Settings,
     store: FakeRecordingStore,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    response = client.post(event_grid_url(calling_settings), json=recording_event("elsewhere"))
+    post_recording(client, calling_settings, Copies(client), call_id_hint="elsewhere")
 
-    assert response.status_code == 200
     assert store.files == {}
-    assert "Recording recording-1 is of a call this process did not answer" in caplog.text
+    assert acs(client).downloaded == []
+    assert "Recording recording-1 is of no call of ours; not stored" in caplog.text
 
 
 def test_recording_storage_is_closed_with_the_app(app: FastAPI, store: FakeRecordingStore) -> None:
@@ -659,3 +713,298 @@ def test_recording_storage_is_closed_with_the_app(app: FastAPI, store: FakeRecor
         pass
 
     assert store.closed
+
+
+# --- Recording events delivered again, late or slowly ---------------------------------------
+
+
+def test_a_redelivered_recording_event_leaves_the_stored_recording_as_it_is(
+    client: TestClient,
+    calling_settings: Settings,
+    engine: Engine,
+    store: FakeRecordingStore,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Event Grid delivers at least once. By the second delivery Call Automation's file is
+    gone (the copy deleted it), so copying again could only fail: it is not tried."""
+    copies = Copies(client)
+    connected(client, calling_settings)
+    control = acs(client)
+    control.recording_files[CONTENT] = MP3
+
+    async def deleting(location: str) -> None:
+        control.deleted_recordings.append(location)
+        control.recording_files.pop(CONTENT)
+
+    control.delete_recording = deleting  # type: ignore[method-assign]
+    caplog.set_level(logging.INFO)
+
+    post_recording(client, calling_settings, copies)
+    post_recording(client, calling_settings, copies)
+
+    key = recording_key(1, "recording-1")
+    row = call_row(engine)
+    assert (row.recording_status, row.recording_key) == ("stored", key)
+    assert store.files == {key: b"".join(MP3)}
+    assert control.downloaded == [CONTENT]
+    assert control.deleted_recordings == [DELETE]
+    assert "Call 1: recording recording-1 is already stored" in caplog.text
+
+
+@pytest.mark.parametrize("failure", ["error", "timeout"])
+def test_a_failed_copy_never_undoes_a_stored_recording(
+    client: TestClient,
+    calling_settings: Settings,
+    engine: Engine,
+    store: FakeRecordingStore,
+    failure: str,
+) -> None:
+    copies = Copies(client)
+    connected(client, calling_settings)
+    acs(client).recording_files[CONTENT] = MP3
+    post_recording(client, calling_settings, copies)
+    if failure == "error":
+        store.fail_with = RuntimeError("storage refused")
+    else:
+        store.gate = a_gate(client)  # never opened: the copy runs out of time
+        log: CallsLog = client.app.state.calls_log  # type: ignore[attr-defined]
+        log.copy_timeout_seconds = 0
+
+    post_recording(client, calling_settings, copies, recording_id="recording-2")
+
+    key = recording_key(1, "recording-1")
+    row = call_row(engine)
+    assert (row.recording_status, row.recording_key) == ("stored", key)
+    assert store.files == {key: b"".join(MP3)}
+
+
+def test_a_recording_event_is_acknowledged_before_its_copy_is_done(
+    client: TestClient, calling_settings: Settings, engine: Engine, store: FakeRecordingStore
+) -> None:
+    copies = Copies(client)
+    connected(client, calling_settings)
+    acs(client).recording_files[CONTENT] = MP3
+    store.gate = a_gate(client)
+
+    response = client.post(event_grid_url(calling_settings), json=recording_event())
+
+    assert response.status_code == 200
+    assert store.copying.wait(5)  # the copy has begun, and is held
+    assert store.files == {}
+    assert call_row(engine).recording_status is None
+    assert client.portal is not None
+    client.portal.call(store.gate.set)
+    copies.wait()
+    assert call_row(engine).recording_status == "stored"
+
+
+def test_a_copy_that_runs_out_of_time_is_marked_not_stored(
+    client: TestClient,
+    calling_settings: Settings,
+    engine: Engine,
+    store: FakeRecordingStore,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    copies = Copies(client)
+    connected(client, calling_settings)
+    acs(client).recording_files[CONTENT] = MP3
+    store.gate = a_gate(client)  # never opened
+    log: CallsLog = client.app.state.calls_log  # type: ignore[attr-defined]
+    log.copy_timeout_seconds = 0
+    caplog.set_level(logging.DEBUG)
+
+    post_recording(client, calling_settings, copies)
+
+    row = call_row(engine)
+    assert (row.recording_status, row.recording_key) == ("not_stored", None)
+    assert store.files == {}
+    assert acs(client).deleted_recordings == []  # Call Automation's copy stays
+    assert "Call 1: recording not stored: copying it timed out" in caplog.text
+    assert "recordings.example.com" not in caplog.text
+
+
+def test_shutting_down_does_not_wait_for_a_copy(
+    app: FastAPI, calling_settings: Settings, engine: Engine, store: FakeRecordingStore
+) -> None:
+    with TestClient(app, base_url="https://testserver") as client:
+        connected(client, calling_settings)
+        acs(client).recording_files[CONTENT] = MP3
+        store.gate = a_gate(client)  # never opened: the copy would wait forever
+        response = client.post(event_grid_url(calling_settings), json=recording_event())
+        assert response.status_code == 200
+        assert store.copying.wait(5)
+
+    row = call_row(engine)
+    assert row.recording_status is None  # neither stored nor given up on
+    assert acs(client).deleted_recordings == []  # Call Automation keeps its copy
+    assert store.closed
+
+
+def test_a_recording_that_comes_after_a_restart_is_stored(
+    calling_settings: Settings,
+    engine: Engine,
+    keys: CallAutomationKeys,
+    store: FakeRecordingStore,
+) -> None:
+    """The call's server call id is on its row, so a process that never saw the call still
+    knows whose recording it is."""
+    first = make_app(calling_settings, engine, keys, store)
+    with TestClient(first, base_url="https://testserver") as client:
+        connected(client, calling_settings)
+    assert call_row(engine).server_call_id == "server-call-1"
+
+    restarted = make_app(calling_settings, engine, keys, store)
+    with TestClient(restarted, base_url="https://testserver") as client:
+        calling: Calling = client.app.state.calling  # type: ignore[attr-defined]
+        assert calling.calls.server_call_ids == {}
+        acs(client).recording_files[CONTENT] = MP3
+        post_recording(client, calling_settings, Copies(client))
+
+    key = recording_key(1, "recording-1")
+    row = call_row(engine)
+    assert (row.recording_status, row.recording_key) == ("stored", key)
+    assert store.files == {key: b"".join(MP3)}
+
+
+# --- How a bridged call's row is closed -----------------------------------------------------
+
+
+class QuietLine:
+    """A media socket whose caller says nothing and never hangs up: what the bridge sees of
+    a call the app is shut down under."""
+
+    client_state = WebSocketState.CONNECTED
+
+    def __init__(self) -> None:
+        self.sent: list[str] = []
+        self.closed = False
+
+    async def receive(self) -> dict[str, Any]:
+        await anyio.sleep_forever()
+        raise AssertionError("unreachable")  # pragma: no cover
+
+    async def send_text(self, text: str) -> None:
+        self.sent.append(text)
+
+    async def close(self, code: int = 1000) -> None:
+        self.closed = True
+
+
+class OpenSession(FakeVoiceSession):
+    """Says its script, then stays open: the conversation is still going."""
+
+    async def events(self) -> AsyncIterator[VoiceEvent]:
+        async for event in super().events():
+            yield event
+        await anyio.sleep_forever()
+
+
+def bridge_until_shut_down(client: TestClient, line: QuietLine) -> None:
+    """Bridge call 1 over `line` until every task waits, then cut it off as the app's
+    shutdown would."""
+    calling: Calling = client.app.state.calling  # type: ignore[attr-defined]
+    active = calling.calls.get(1)
+    assert active is not None
+
+    async def run() -> None:
+        async with anyio.create_task_group() as tasks:
+            tasks.start_soon(calling.bridge, line, active)  # type: ignore[arg-type]
+            await anyio.wait_all_tasks_blocked()
+            tasks.cancel_scope.cancel()
+
+    assert client.portal is not None
+    client.portal.call(run)
+
+
+def test_a_call_whose_voice_service_is_unavailable_is_closed_as_such(
+    client: TestClient, calling_settings: Settings, engine: Engine, keys: CallAutomationKeys
+) -> None:
+    async def unreachable(settings: Settings) -> FakeVoiceSession:
+        raise OSError("unreachable")
+
+    client.app.state.calling.hooks.voice_session_factory = unreachable  # type: ignore[attr-defined]
+    media, _ = connect_call(client, calling_settings, keys)
+
+    with (
+        pytest.raises(WebSocketDisconnect),
+        client.websocket_connect(media, headers=keys.header()) as socket,
+    ):
+        socket.receive_text()
+
+    row = call_row(engine)
+    assert (row.outcome, row.outcome_detail) == ("error", "voice_unavailable")
+    assert acs(client).hang_ups == ["connection-1"]
+
+
+def test_a_call_whose_bridge_fails_is_closed_as_failed(
+    client: TestClient,
+    calling_settings: Settings,
+    engine: Engine,
+    keys: CallAutomationKeys,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def broken_run_call(*args: Any) -> CallRecord:
+        raise RuntimeError("the call broke")
+
+    async def voice(settings: Settings) -> FakeVoiceSession:
+        return FakeVoiceSession([])
+
+    client.app.state.calling.hooks.voice_session_factory = voice  # type: ignore[attr-defined]
+    monkeypatch.setattr("receptionist.calling.run_call", broken_run_call)
+    media, _ = connect_call(client, calling_settings, keys)
+
+    with (
+        pytest.raises(WebSocketDisconnect),
+        client.websocket_connect(media, headers=keys.header()) as socket,
+    ):
+        socket.send_text(media_message(FRAME))
+        socket.receive_text()
+
+    row = call_row(engine)
+    assert (row.outcome, row.outcome_detail) == ("error", "failed")
+    assert acs(client).hang_ups == ["connection-1"]
+
+
+def test_a_call_cut_off_by_shutting_down_is_closed_as_failed(
+    clock: FakeClock, client: TestClient, calling_settings: Settings, engine: Engine
+) -> None:
+    sessions: list[FakeVoiceSession] = []
+
+    async def voice(settings: Settings) -> FakeVoiceSession:
+        sessions.append(OpenSession([]))
+        return sessions[-1]
+
+    client.app.state.calling.hooks.voice_session_factory = voice  # type: ignore[attr-defined]
+    connected(client, calling_settings)
+    line = QuietLine()
+
+    bridge_until_shut_down(client, line)
+
+    row = call_row(engine)
+    assert (row.outcome, row.outcome_detail) == ("error", "failed")
+    assert acs(client).hang_ups == ["connection-1"]
+    assert line.closed
+    [session] = sessions
+    assert session.closed
+
+
+def test_a_call_shut_down_while_its_last_words_play_still_saves_its_record(
+    clock: FakeClock, client: TestClient, calling_settings: Settings, engine: Engine
+) -> None:
+    """The conversation is over and its record made; the app shuts down while the agent's
+    last words play out (on a clock that never moves): the record is still saved."""
+
+    async def voice(settings: Settings) -> FakeVoiceSession:
+        return FakeVoiceSession([AudioOut(FRAME * 50)])
+
+    client.app.state.calling.hooks.voice_session_factory = voice  # type: ignore[attr-defined]
+    connected(client, calling_settings)
+    line = QuietLine()
+
+    bridge_until_shut_down(client, line)
+
+    assert len(line.sent) == 1  # the last words were sent to the call, and were playing
+    row = call_row(engine)
+    assert (row.outcome, row.outcome_detail) == ("completed", None)
+    assert row.duration_seconds is not None
+    assert acs(client).hang_ups == ["connection-1"]

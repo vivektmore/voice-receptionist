@@ -187,8 +187,6 @@ async def test_the_default_hooks_log_and_miss_the_handoff(
         outcome="completed",
         handoff=None,
         transcript=[TranscriptTurn(speaker="caller", text="My name is Jane.", at_seconds=1)],
-        latency_ms_p50=None,
-        latency_ms_p95=None,
         usage=TokenUsage(),
         cost_usd=None,
     )
@@ -262,11 +260,15 @@ async def test_a_call_that_was_never_answered_is_not_hung_up(settings: Settings)
 
 
 class FakeStore:
-    """Numbers calls from 1; `failures` makes the next calls to `start` fail."""
+    """Numbers calls from 1; `failures` makes the next calls to `start` fail. Server call ids
+    are kept in `server_calls`; `lookups_fail` makes finding a call by one fail."""
 
     def __init__(self, failures: int = 0) -> None:
         self.started = 0
         self.failures = failures
+        self.server_calls: dict[str, int] = {}
+        self.kept: list[tuple[int, str]] = []  # each write of a server call id
+        self.lookups_fail = False
 
     async def start(self, channel: str, started_at: object) -> int:
         if self.failures:
@@ -274,6 +276,15 @@ class FakeStore:
             raise RuntimeError("database down")
         self.started += 1
         return self.started
+
+    async def connected(self, call_id: int, server_call_id: str) -> None:
+        self.kept.append((call_id, server_call_id))
+        self.server_calls[server_call_id] = call_id
+
+    async def call_of(self, server_call_id: str) -> int | None:
+        if self.lookups_fail:
+            raise RuntimeError("database down")
+        return self.server_calls.get(server_call_id)
 
 
 def answering_calling(settings: Settings, store: FakeStore | None = None) -> Calling:
@@ -699,8 +710,6 @@ def finished(call_id: int = 4) -> tuple[CallRecord, CallContext]:
         outcome="missed_handoff",
         handoff=HandoffSummary(reason="asked_for_person", urgency="routine"),
         transcript=[],
-        latency_ms_p50=None,
-        latency_ms_p95=None,
         usage=TokenUsage(),
         cost_usd=None,
     )
@@ -801,3 +810,113 @@ async def test_an_abandon_hook_that_fails_is_logged(
 
 def test_each_calling_service_has_its_own_finish_listeners() -> None:
     assert CallingHooks().finish_listeners is not CallingHooks().finish_listeners
+
+
+RECORDING_SUBJECT = "/recording/call/call-1/serverCallId/server-call-1/recordingId/recording-1"
+RECORDING_DATA = {
+    "recordingStorageInfo": {
+        "recordingChunks": [{"index": 0, "contentLocation": "https://storage.example.com/a"}]
+    }
+}
+
+
+@pytest.mark.anyio
+async def test_a_recording_event_is_handled_only_while_the_service_runs(
+    settings: Settings,
+) -> None:
+    calling = answering_calling(settings)
+
+    with pytest.raises(RuntimeError, match="not running"):
+        await calling.recording_ready(RECORDING_SUBJECT, RECORDING_DATA)
+
+
+@pytest.mark.anyio
+async def test_a_recording_of_an_earlier_process_is_matched_by_its_row(
+    settings: Settings,
+) -> None:
+    """The in-memory map is empty after a restart; the row's server call id still matches."""
+    store = FakeStore()
+    store.server_calls["server-call-1"] = 3
+    calling = answering_calling(settings, store)
+    heard: list[RecordingReady] = []
+
+    async def on_recording_ready(recording: RecordingReady) -> None:
+        heard.append(recording)
+
+    calling.hooks.on_recording_ready = on_recording_ready
+
+    with anyio.fail_after(5):
+        async with calling.running():
+            await calling.recording_ready(RECORDING_SUBJECT, RECORDING_DATA)
+            await anyio.wait_all_tasks_blocked()
+
+    [recording] = heard
+    assert (recording.call_id, recording.recording_id) == (3, "recording-1")
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("failing", ["lookup", "hook"])
+async def test_a_recording_that_cannot_be_handled_is_logged(
+    settings: Settings, caplog: pytest.LogCaptureFixture, failing: str
+) -> None:
+    store = FakeStore()
+    store.lookups_fail = failing == "lookup"
+    calling = answering_calling(settings, store)
+
+    async def failing_hook(recording: RecordingReady) -> None:
+        raise RuntimeError("storage down")
+
+    calling.hooks.on_recording_ready = failing_hook
+
+    with anyio.fail_after(5):
+        async with calling.running():
+            await calling.recording_ready(RECORDING_SUBJECT, RECORDING_DATA)
+            await anyio.wait_all_tasks_blocked()
+
+    assert "Recording recording-1: handling it failed: RuntimeError" in caplog.text
+    assert "storage.example.com" not in caplog.text
+
+
+@pytest.mark.anyio
+async def test_the_server_call_id_is_kept_on_the_row_once(settings: Settings) -> None:
+    store = FakeStore()
+    calling = answering_calling(settings, store)
+
+    with anyio.fail_after(5):
+        async with calling.running():
+            await calling.incoming(BROWSER_CALL)
+            await calling.callback(1, connected_event("server-call-1"))  # the same id again
+
+    assert store.kept == [(1, "server-call-1")]
+
+
+@pytest.mark.anyio
+async def test_a_server_call_id_that_cannot_be_kept_leaves_the_call_going(
+    settings: Settings, caplog: pytest.LogCaptureFixture
+) -> None:
+    class Unkept(FakeStore):
+        async def connected(self, call_id: int, server_call_id: str) -> None:
+            raise RuntimeError("database down")
+
+    calling = answering_calling(settings, Unkept())
+
+    with anyio.fail_after(5):
+        async with calling.running():
+            await calling.incoming(BROWSER_CALL)
+            active = calling.calls.get(1)
+            assert active is not None
+            assert active.server_call_id == "server-call-1"
+            active.bridged = True  # left to the test, not the watchdog
+
+    assert "Call 1: keeping its server call id failed: RuntimeError" in caplog.text
+    control: FakeCallControl = calling.control  # type: ignore[assignment]
+    assert len(control.answers) == 1
+
+
+def connected_event(server_call_id: str) -> CallbackEvent:
+    return CallbackEvent(
+        type="CallConnected",
+        call_connection_id="connection-1",
+        server_call_id=server_call_id,
+        data={},
+    )

@@ -238,8 +238,8 @@ async def call_detail(request: Request, call_id: int, key: str | None = None) ->
 async def call_recording(request: Request, call_id: int) -> Response:
     if not call_page.is_owner(request):
         return call_page.unauthorized()
-    chunks = await _calls_log(request).open_recording(call_id)
-    if chunks is None:
+    recording = await _calls_log(request).open_recording(call_id)
+    if recording is None:
         return Response(
             "This call has no recording.",
             status_code=404,
@@ -247,7 +247,11 @@ async def call_recording(request: Request, call_id: int) -> Response:
             headers=call_page.PAGE_HEADERS,
         )
     return StreamingResponse(
-        chunks,
+        recording.chunks,
         media_type=RECORDING_CONTENT_TYPE,
-        headers={**call_page.PAGE_HEADERS, "Content-Disposition": "inline"},
+        headers={
+            **call_page.PAGE_HEADERS,
+            "Content-Disposition": "inline",
+            "Content-Length": str(recording.size),
+        },
     )

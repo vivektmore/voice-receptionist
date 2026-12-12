@@ -1,8 +1,11 @@
+import logging
+from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
 
 from receptionist.config import Settings
+from receptionist.log_setup import APP_LOGGER
 
 REQUIRED_ENV = {
     "DATABASE_URL": "postgresql+psycopg://receptionist:receptionist@localhost:5432/receptionist",
@@ -45,3 +48,15 @@ def settings(full_env: pytest.MonkeyPatch) -> Settings:
 @pytest.fixture
 def anyio_backend() -> str:
     return "asyncio"
+
+
+@pytest.fixture(autouse=True)
+def app_logger() -> Iterator[logging.Logger]:
+    """The app's logger as it was, after each test: a test that configures logging (through
+    an entry point) would otherwise stop `caplog`, on the root logger, hearing later tests."""
+    app = logging.getLogger(APP_LOGGER)
+    handlers, level, propagate = list(app.handlers), app.level, app.propagate
+    yield app
+    app.handlers[:] = handlers
+    app.setLevel(level)
+    app.propagate = propagate

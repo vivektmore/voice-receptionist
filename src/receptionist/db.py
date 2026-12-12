@@ -132,6 +132,7 @@ class Call(Base):
         CheckConstraint(_one_of("outcome_detail", OutcomeDetail), name="outcome_detail"),
         CheckConstraint(_one_of("recording_status", RecordingState), name="recording_status"),
         Index(None, "started_at"),
+        Index(None, "server_call_id"),
     )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
@@ -144,6 +145,9 @@ class Call(Base):
     # The patient the call identified, if any: the only personal reference a call keeps
     # outside its transcript and handoff summary.
     patient_id: Mapped[int | None] = mapped_column(Integer)
+    # Call Automation's id for the call, which its recording events name: kept here so a
+    # recording that is ready after a restart is still matched to its call.
+    server_call_id: Mapped[str | None] = mapped_column(String(512))
     # The recording's key in the app's recording storage: never a URL.
     recording_key: Mapped[str | None] = mapped_column(String(1024))
     recording_status: Mapped[RecordingState | None] = mapped_column(String(16))

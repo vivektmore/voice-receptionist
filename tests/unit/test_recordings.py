@@ -143,10 +143,11 @@ async def test_a_recording_is_stored_and_read_back_with_the_managed_identity() -
     await store.put("calls/1/a.mp3", chunks(b"ID3", b"frames"))
     opened = await store.open("calls/1/a.mp3")
     assert opened is not None
-    audio = b"".join([chunk async for chunk in opened])
+    audio = b"".join([chunk async for chunk in opened.chunks])
     await store.aclose()
 
     assert audio == b"ID3frames"
+    assert opened.size == len(b"ID3frames")  # for the response's Content-Length
     assert service.blobs == {"/recordings/calls/1/a.mp3": b"ID3frames"}
     put_list = next(r for r in service.requests if "comp=blocklist" in r.url)
     assert put_list.headers["x-ms-blob-content-type"] == "audio/mpeg"

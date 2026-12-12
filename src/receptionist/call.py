@@ -184,9 +184,10 @@ class CallRecord(_Record):
     (outcome `missed_handoff`, so the front desk can call back) or the call ended first.
     `cost_usd` is None when no prices are configured, so an unpriced call never reads $0.
     `turn_latencies_ms` holds each timed turn's latency (the caller's end of speech to the
-    agent's first audio); `latency_ms_p50` and `latency_ms_p95` are their nearest-rank
-    percentiles (`percentile`): None without a timed turn, and that turn's own latency with
-    one. `patient_id` is the patient the call identified, if any.
+    agent's first audio), and is the record's only latency data: `latency_ms_p50` and
+    `latency_ms_p95` are worked out from it, as nearest-rank percentiles (`percentile`): None
+    without a timed turn, and that turn's own latency with one. `patient_id` is the patient
+    the call identified, if any.
     """
 
     call_id: int
@@ -197,8 +198,6 @@ class CallRecord(_Record):
     outcome: CallOutcome
     handoff: HandoffSummary | None
     transcript: list[TranscriptTurn]
-    latency_ms_p50: int | None
-    latency_ms_p95: int | None
     usage: TokenUsage
     cost_usd: Decimal | None
     turn_latencies_ms: list[int] = []
@@ -207,6 +206,14 @@ class CallRecord(_Record):
     @property
     def handoff_reason(self) -> SummaryReason | None:
         return self.handoff.reason if self.handoff else None
+
+    @property
+    def latency_ms_p50(self) -> int | None:
+        return percentile(self.turn_latencies_ms, 50)
+
+    @property
+    def latency_ms_p95(self) -> int | None:
+        return percentile(self.turn_latencies_ms, 95)
 
 
 # --- Pure helpers -------------------------------------------------------------------------
@@ -472,8 +479,6 @@ class CallOrchestrator:
             outcome=outcome,
             handoff=handoff,
             transcript=list(self._transcript),
-            latency_ms_p50=percentile(self._latencies, 50),
-            latency_ms_p95=percentile(self._latencies, 95),
             usage=self._usage,
             cost_usd=cost,
             turn_latencies_ms=list(self._latencies),

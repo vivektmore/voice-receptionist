@@ -6,6 +6,7 @@ import base64
 import faulthandler
 import json
 import logging
+import threading
 from collections.abc import AsyncIterator, Iterator
 from typing import Any
 
@@ -99,6 +100,7 @@ class Hooks:
         self.finished: list[CallRecord] = []
         self.finished_contexts: list[CallContext] = []
         self.recordings: list[RecordingReady] = []
+        self.recorded = threading.Event()  # set from the app's loop, waited on by the test
         self.handoffs: list[tuple[CallContext, HandoffSummary]] = []
         self.handoff_answer: HandoffOutcome = "missed"
         self.sessions: list[FakeVoiceSession] = []
@@ -111,6 +113,7 @@ class Hooks:
 
     async def on_recording_ready(self, recording: RecordingReady) -> None:
         self.recordings.append(recording)
+        self.recorded.set()
 
     def on_handoff(self, context: CallContext) -> Any:
         async def ring(summary: HandoffSummary) -> HandoffOutcome:
@@ -481,6 +484,7 @@ def test_recording_ready_goes_to_its_hook_without_logging_locations(
 
     with caplog.at_level(logging.DEBUG):
         response = client.post(event_grid_url(calling_settings), json=event)
+        assert hooks.recorded.wait(5)  # handed to the hook in the background
 
     assert response.status_code == 200
     [recording] = hooks.recordings

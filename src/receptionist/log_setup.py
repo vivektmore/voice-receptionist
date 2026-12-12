@@ -2,7 +2,8 @@
 
 The app's own loggers (`receptionist.*`) write one JSON object per line to standard error:
 `time`, `level`, `logger` and `message`, plus any fields a log call hands over as
-`extra={"fields": {...}}` (the calls log's line for each finished call). The Azure SDKs'
+`extra={"fields": {...}}` (the calls log's line for each finished call). They do not
+propagate to the root logger, so a host's own handler never writes them twice. The Azure SDKs'
 loggers are left at Python's default, warnings and up, so request URLs never reach the log.
 """
 
@@ -47,3 +48,6 @@ def configure_logging() -> None:
         handler.setFormatter(JsonFormatter())
         app.addHandler(handler)
     app.setLevel(logging.INFO)
+    # The app's handler writes its lines; a host's root handler (uvicorn's, say) must not
+    # write them a second time.
+    app.propagate = False

@@ -10,6 +10,7 @@ app's managed identity (`DefaultAzureCredential`); it holds no key or connection
 import hashlib
 import logging
 from collections.abc import AsyncIterable, AsyncIterator
+from dataclasses import dataclass
 from typing import Any, Protocol
 
 from azure.core.credentials_async import AsyncTokenCredential
@@ -32,13 +33,22 @@ def recording_key(call_id: int, recording_id: str) -> str:
     return f"calls/{call_id}/{digest}.mp3"
 
 
+@dataclass(frozen=True, slots=True)
+class StoredRecording:
+    """A stored recording, opened: its size in bytes (the response's Content-Length) and its
+    bytes, in order."""
+
+    size: int
+    chunks: AsyncIterator[bytes]
+
+
 class RecordingStore(Protocol):
     async def put(self, key: str, chunks: AsyncIterable[bytes]) -> None:
         """Store a recording under `key`, replacing any recording there."""
         ...
 
-    async def open(self, key: str) -> AsyncIterator[bytes] | None:
-        """The recording's bytes, or None when nothing is stored under `key`."""
+    async def open(self, key: str) -> StoredRecording | None:
+        """The recording, or None when nothing is stored under `key`."""
         ...
 
     async def aclose(self) -> None: ...
@@ -83,13 +93,13 @@ class BlobRecordingStore:
             content_settings=ContentSettings(content_type=RECORDING_CONTENT_TYPE),
         )
 
-    async def open(self, key: str) -> AsyncIterator[bytes] | None:
+    async def open(self, key: str) -> StoredRecording | None:
         try:
             download = await self._container().download_blob(key)
         except ResourceNotFoundError:
             return None
         chunks: AsyncIterator[bytes] = download.chunks()
-        return chunks
+        return StoredRecording(size=download.size, chunks=chunks)
 
     async def aclose(self) -> None:
         if self._client is not None:

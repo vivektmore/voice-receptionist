@@ -10,18 +10,8 @@ import pytest
 
 from receptionist import voice_session
 from receptionist.config import Settings
-from receptionist.log_setup import APP_LOGGER, JsonFormatter, configure_logging
+from receptionist.log_setup import JsonFormatter, configure_logging
 from receptionist.server import build_app
-
-
-@pytest.fixture(autouse=True)
-def app_logger() -> Iterator[logging.Logger]:
-    """The app's logger as it was, after each test: other tests capture its records."""
-    app = logging.getLogger(APP_LOGGER)
-    handlers, level = list(app.handlers), app.level
-    yield app
-    app.handlers[:] = handlers
-    app.setLevel(level)
 
 
 @pytest.fixture
@@ -104,3 +94,26 @@ def test_the_apps_own_logs_are_json_lines(app_logger: logging.Logger) -> None:
     }
     assert (failed["level"], failed["error"]) == ("ERROR", "ValueError")
     assert "a caller's words" not in stream.getvalue()
+
+
+def test_the_apps_lines_are_written_once_even_under_a_root_handler(
+    app_logger: logging.Logger,
+) -> None:
+    """A host (uvicorn, say) may log through the root logger too: the app's lines go out
+    through the app's own handler only, not a second time through the root's."""
+    root = logging.getLogger()
+    host = logging.StreamHandler(io.StringIO())
+    root.addHandler(host)
+    try:
+        configure_logging()
+        [handler] = [h for h in app_logger.handlers if isinstance(h.formatter, JsonFormatter)]
+        stream = io.StringIO()
+        handler.setStream(stream)  # type: ignore[attr-defined]
+
+        logging.getLogger("receptionist.calls_log").info("Call %s finished", 3)
+    finally:
+        root.removeHandler(host)
+
+    assert app_logger.propagate is False
+    assert len(stream.getvalue().splitlines()) == 1
+    assert host.stream.getvalue() == ""

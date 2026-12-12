@@ -1,7 +1,10 @@
-"""Call records: metrics, outcome detail, patient id and the recording's storage key.
+"""Call records: metrics, outcome detail, patient id, server call id and the recording's
+storage key.
 
 The recording is kept by key in the app's own storage and streamed through the app, so the
-row holds a key, never a URL: `recording_url` becomes `recording_key`.
+row holds a key, never a URL: `recording_url` becomes `recording_key`. The server call id,
+which recording events name, is kept (and indexed) so that a recording ready after a restart
+is still matched to its call.
 
 Revision ID: 0003
 Revises: 0002
@@ -27,6 +30,7 @@ NEW_COLUMNS = {
     "input_audio_tokens": sa.Integer(),
     "output_audio_tokens": sa.Integer(),
     "text_tokens": sa.Integer(),
+    "server_call_id": sa.String(512),
 }
 CHECKS = {
     "outcome": "outcome IN ('completed', 'handed_off', 'missed_handoff', 'time_limit', 'error')",
@@ -49,9 +53,11 @@ def upgrade() -> None:
         op.add_column("calls", sa.Column(name, type_, nullable=True))
     for name, condition in CHECKS.items():
         op.create_check_constraint(f"ck_calls_{name}", "calls", condition)
+    op.create_index("ix_calls_server_call_id", "calls", ["server_call_id"])
 
 
 def downgrade() -> None:
+    op.drop_index("ix_calls_server_call_id", table_name="calls")
     for name in CHECKS:
         op.drop_constraint(f"ck_calls_{name}", "calls", type_="check")
     for name in reversed(NEW_COLUMNS):

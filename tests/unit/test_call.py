@@ -1430,3 +1430,31 @@ async def test_ending_the_call_while_the_front_desk_rings_is_refused(settings: S
 
     assert ("c2", {"error": TRANSFERRING}) in session.function_results
     assert record.outcome == "handed_off"
+
+
+@pytest.mark.parametrize(
+    ("latencies", "expected"),
+    [([], (None, None)), ([640], (640, 640)), ([300, 1200, 500, 900], (500, 1200))],
+    ids=["no-timed-turn", "one-timed-turn", "four-timed-turns"],
+)
+def test_a_records_latency_percentiles_come_from_its_timed_turns(
+    latencies: list[int], expected: tuple[int | None, int | None]
+) -> None:
+    """The record keeps its turns' latencies only: p50 and p95 are worked out from them, so
+    the two can never disagree."""
+    record = CallRecord(
+        call_id=1,
+        channel="browser",
+        started_at=START,
+        ended_at=START,
+        duration_seconds=1.0,
+        outcome="completed",
+        handoff=None,
+        transcript=[],
+        usage=TokenUsage(),
+        cost_usd=None,
+        turn_latencies_ms=latencies,
+    )
+
+    assert (record.latency_ms_p50, record.latency_ms_p95) == expected
+    assert "latency_ms_p50" not in CallRecord.model_fields

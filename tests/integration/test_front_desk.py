@@ -618,8 +618,6 @@ def finished_record(outcome: str, handoff: HandoffSummary | None) -> CallRecord:
         outcome=outcome,  # type: ignore[arg-type]
         handoff=handoff,
         transcript=[],
-        latency_ms_p50=None,
-        latency_ms_p95=None,
         usage=TokenUsage(),
         cost_usd=None,
     )

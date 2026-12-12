@@ -7,13 +7,19 @@ its recording copied into the app's recording storage once Call Automation has i
 - `call_abandoned` (`on_call_abandoned`): a call that never reached the end of a
   conversation (its media never connected, for one) is closed as outcome `error`, with why
   in `outcome_detail` and its duration counted from answering;
-- `recording_ready` (`on_recording_ready`): the recording is downloaded from Call
-  Automation through its SDK, written to the `RecordingStore` under a key (never a URL),
-  and then deleted from Call Automation's storage. Without a store it is marked not stored.
+- `recording_ready` (`on_recording_ready`, run in the background once Event Grid has been
+  answered): the recording is downloaded from Call Automation through its SDK, written to
+  the `RecordingStore` under a key (never a URL), and then deleted from Call Automation's
+  storage. Without a store it is marked not stored.
 
-Latency: `latency_ms_p50` and `latency_ms_p95` are the nearest-rank percentiles of the
-record's per-turn latencies (`call.percentile`): null when no turn was timed, and with one
-timed turn both are that turn's latency. `turns_timed` says how many turns they cover.
+Event Grid delivers at least once, so a recording event may come again after its file was
+copied and deleted: a recording already stored under its key is left as it is, and a copy
+that fails or runs past `COPY_TIMEOUT_SECONDS` marks the recording not stored only if no
+recording is stored for the call (a stored one is never undone).
+
+Latency: `latency_ms_p50` and `latency_ms_p95` are the record's own, worked out from its
+per-turn latencies (nearest rank, `call.percentile`): null when no turn was timed, and with
+one timed turn both are that turn's latency. `turns_timed` says how many turns they cover.
 
 The log line for a call (one JSON object, through `log_setup`) carries the calls page's
 fields (time, channel, outcome, duration, latency, cost, handoff status) and counts, and the
@@ -30,14 +36,17 @@ import anyio
 from sqlalchemy import Engine, select, update
 
 from receptionist.acs import RecordingReady
-from receptionist.call import CallRecord, percentile
+from receptionist.call import CallRecord
 from receptionist.calling import AbandonedCall, CallContext, Calling, RecordingStatus
 from receptionist.db import Call, RecordingState, session_scope
-from receptionist.recordings import RecordingStore, recording_key
+from receptionist.recordings import RecordingStore, StoredRecording, recording_key
 
 logger = logging.getLogger(__name__)
 
 CALLS_SHOWN = 100
+# The most copying one recording may take: a 5-minute MP3 is a few megabytes, so this is
+# room for a slow link, not a slow file. A copy that takes longer is given up on.
+COPY_TIMEOUT_SECONDS = 120.0
 DURATION_QUANTUM = Decimal("0.001")  # the precision of `calls.duration_seconds`
 
 # What a call's recording status at its end means for its row.
@@ -94,6 +103,7 @@ class CallsLog:
         self._calling = calling
         self._engine = engine
         self.store = store
+        self.copy_timeout_seconds = COPY_TIMEOUT_SECONDS
 
     # --- Hooks for the calling service ---
 
@@ -111,8 +121,8 @@ class CallsLog:
                 row.outcome_detail = None
                 row.duration_seconds = _seconds(record.duration_seconds)
                 row.transcript = [turn.model_dump(mode="json") for turn in record.transcript]
-                row.latency_ms_p50 = percentile(record.turn_latencies_ms, 50)
-                row.latency_ms_p95 = percentile(record.turn_latencies_ms, 95)
+                row.latency_ms_p50 = record.latency_ms_p50
+                row.latency_ms_p95 = record.latency_ms_p95
                 row.turns_timed = len(record.turn_latencies_ms)
                 row.input_audio_tokens = record.usage.input_audio_tokens
                 row.output_audio_tokens = record.usage.output_audio_tokens
@@ -155,32 +165,42 @@ class CallsLog:
         log_call(row)
 
     async def recording_ready(self, recording: RecordingReady) -> None:
-        """The app's `on_recording_ready`: copy the recording into the store."""
+        """The app's `on_recording_ready`: copy the recording into the store, once."""
         call_id = recording.call_id
         if call_id is None:
-            logger.warning(
-                "Recording %s is of a call this process did not answer; not stored",
-                recording.recording_id,
-            )
+            logger.warning("Recording %s is of no call of ours; not stored", recording.recording_id)
             return
         if self.store is None:
             logger.warning("Call %s: recording not stored: no recording storage is set", call_id)
-            await self._mark(call_id, "not_stored", None)
+            await self._not_stored(call_id)
             return
         if not recording.content_locations:
             logger.warning("Call %s: recording not stored: it has no audio file", call_id)
-            await self._mark(call_id, "not_stored", None)
+            await self._not_stored(call_id)
             return
         key = recording_key(call_id, recording.recording_id)
+        if await self._stored_under(call_id) == key:
+            # A delivery again: Call Automation's file may be gone, and the copy is kept.
+            logger.info("Call %s: recording %s is already stored", call_id, recording.recording_id)
+            return
         try:
-            await self.store.put(key, self._download(recording.content_locations))
+            with anyio.move_on_after(self.copy_timeout_seconds) as copying:
+                await self.store.put(key, self._download(recording.content_locations))
         except Exception as exc:
             logger.error(
                 "Call %s: recording not stored: copying it failed: %s", call_id, type(exc).__name__
             )
-            await self._mark(call_id, "not_stored", None)
+            await self._not_stored(call_id)
             return
-        await self._mark(call_id, "stored", key)
+        if copying.cancelled_caught:
+            logger.error(
+                "Call %s: recording not stored: copying it timed out after %.0f s",
+                call_id,
+                self.copy_timeout_seconds,
+            )
+            await self._not_stored(call_id)
+            return
+        await self._stored(call_id, key)
         logger.info("Call %s: recording %s stored", call_id, recording.recording_id)
         await self._delete_from_call_automation(call_id, recording)
 
@@ -202,14 +222,36 @@ class CallsLog:
                     type(exc).__name__,
                 )
 
-    async def _mark(self, call_id: int, state: RecordingState, key: str | None) -> None:
-        def write() -> None:
+    async def _stored_under(self, call_id: int) -> str | None:
+        """The key of the call's stored recording, if one is stored."""
+
+        def read() -> str | None:
             with session_scope(self._engine) as session:
-                session.execute(
-                    update(Call)
-                    .where(Call.id == call_id)
-                    .values(recording_status=state, recording_key=key)
+                return session.scalar(
+                    select(Call.recording_key).where(
+                        Call.id == call_id, Call.recording_status == "stored"
+                    )
                 )
+
+        return await anyio.to_thread.run_sync(read)
+
+    async def _stored(self, call_id: int, key: str) -> None:
+        await self._mark(call_id, "stored", key)
+
+    async def _not_stored(self, call_id: int) -> None:
+        """Never over a stored recording: a failed copy of a delivery that came again must
+        not lose the copy already made."""
+        await self._mark(call_id, "not_stored", None, keep_stored=True)
+
+    async def _mark(
+        self, call_id: int, state: RecordingState, key: str | None, *, keep_stored: bool = False
+    ) -> None:
+        def write() -> None:
+            statement = update(Call).where(Call.id == call_id)
+            if keep_stored:
+                statement = statement.where(Call.recording_status.is_distinct_from("stored"))
+            with session_scope(self._engine) as session:
+                session.execute(statement.values(recording_status=state, recording_key=key))
 
         await anyio.to_thread.run_sync(write)
 
@@ -235,7 +277,7 @@ class CallsLog:
 
         return await anyio.to_thread.run_sync(read)
 
-    async def open_recording(self, call_id: int) -> AsyncIterator[bytes] | None:
+    async def open_recording(self, call_id: int) -> StoredRecording | None:
         """The stored recording of a call, or None when it has none."""
         if self.store is None:
             return None
