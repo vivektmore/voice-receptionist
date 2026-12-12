@@ -19,9 +19,14 @@ Callbacks and the media socket must also carry Call Automation's signed token
 When the front desk answers a handoff, the app leaves the call (the caller and the desk
 stay on it) instead of hanging up.
 
-The call is recorded from `CallConnected` when `RECORDING_CONTAINER_URL` is set; a recording
-that fails to start leaves the call going, marked as not recorded. What happens on a handoff,
-after a call and when a recording is ready is up to `CallingHooks`.
+The call is recorded from `CallConnected` when `RECORDING_STORAGE_ACCOUNT_URL` is set; a
+recording that fails to start leaves the call going, marked as not recorded. What happens on
+a handoff, after a call and when a recording is ready is up to `CallingHooks`.
+
+Every answered call ends in exactly one hook: `on_call_finished` with the call's record, or,
+for a call that never reached the end of a conversation (its media never connected, the
+voice service could not be reached, or the bridge failed or was cut off),
+`on_call_abandoned`, so no call's row is left open.
 
 Every answered call has a watchdog, so no call is left open with nobody on our side: it is
 hung up if its media socket has not opened `BRIDGE_TIMEOUT_SECONDS` after answering, and in
@@ -76,7 +81,7 @@ from receptionist.call import (
     clinic_tools,
 )
 from receptionist.config import Settings, load_settings
-from receptionist.db import Call, CallChannel, session_scope
+from receptionist.db import Call, CallChannel, OutcomeDetail, session_scope
 from receptionist.media_bridge import CallLine, TranscriptFeeds, TranscriptTap, run_call
 from receptionist.phone_numbers import to_e164
 from receptionist.voice_session import AzureVoiceLiveSession, VoiceSession
@@ -92,8 +97,10 @@ POLICY_VIOLATION = 1008
 BRIDGE_TIMEOUT_SECONDS = 15.0
 # The most hanging up may take when the bridge ends, even while the app shuts down.
 HANG_UP_TIMEOUT_SECONDS = 10.0
+# The most the hooks told that a call is over may take, even while the app shuts down.
+FINISH_TIMEOUT_SECONDS = 10.0
 
-# Whether the call is being recorded: "off" (no container set), "pending" (until
+# Whether the call is being recorded: "off" (no storage set), "pending" (until
 # `CallConnected`), "started", or "failed" (it was meant to be recorded and is not).
 type RecordingStatus = Literal["off", "pending", "started", "failed"]
 
@@ -112,8 +119,18 @@ class CallContext:
     recording: RecordingStatus
 
 
+@dataclass(frozen=True, slots=True)
+class AbandonedCall:
+    """An answered call that ended without a record: `reason` says why."""
+
+    context: CallContext
+    reason: OutcomeDetail
+    ended_at: datetime
+
+
 type HandoffProvider = Callable[[CallContext], HandoffSink]
 type FinishedHook = Callable[[CallRecord, CallContext], Awaitable[None]]
+type AbandonedHook = Callable[[AbandonedCall], Awaitable[None]]
 
 
 def no_front_desk(context: CallContext) -> HandoffSink:
@@ -134,6 +151,15 @@ async def log_finished_call(record: CallRecord, context: CallContext) -> None:
         record.outcome,
         record.duration_seconds,
         context.recording,
+    )
+
+
+async def log_abandoned_call(abandoned: AbandonedCall) -> None:
+    logger.info(
+        "Call %s ended without a record (%s): %s",
+        abandoned.context.call_id,
+        abandoned.context.channel,
+        abandoned.reason,
     )
 
 
@@ -167,6 +193,8 @@ class CallingHooks:
     # Told of every finished call before `on_call_finished`, each on its own: one that
     # fails stops neither the others nor the app's hook.
     finish_listeners: list[FinishedHook] = field(default_factory=list)
+    # An answered call that ended without a record; the app's to replace.
+    on_call_abandoned: AbandonedHook = log_abandoned_call
     on_recording_ready: Callable[[RecordingReady], Awaitable[None]] = log_recording
     on_call_event: Callable[[CallContext, CallbackEvent], Awaitable[None]] = log_call_event
     voice_session_factory: Callable[[Settings], Awaitable[VoiceSession]] = open_voice_live
@@ -186,6 +214,7 @@ class ActiveCall:
     recording: RecordingStatus = "off"
     bridged: bool = False
     over: bool = False  # hung up by us, or disconnected on ACS's side
+    finished: bool = False  # a finish or abandon hook has been told
     disconnected: anyio.Event = field(default_factory=anyio.Event)
     watchdog: anyio.CancelScope = field(default_factory=anyio.CancelScope)
 
@@ -429,7 +458,7 @@ class Calling:
             channel=channel,
             caller_id=call.caller.raw_id if channel == "browser" else None,
             callback_url=self.callback_url(call_id),
-            recording="off" if self.settings.recording_container_url is None else "pending",
+            recording="off" if self.settings.recording_storage_account_url is None else "pending",
         )
         self.calls.add(active)
         try:
@@ -442,6 +471,7 @@ class Calling:
         except Exception as exc:
             logger.error("Call %s: answering failed: %s", call_id, type(exc).__name__)
             self.calls.remove(active)
+            await self._abandon(active, "never_connected")
             return
         active.call_connection_id = answered.call_connection_id
         self.calls.connected(active, answered.server_call_id or call.server_call_id)
@@ -472,6 +502,7 @@ class Calling:
         active.disconnected.set()
         if not active.bridged:
             self.calls.remove(active)
+            await self._abandon(active, "never_connected")
 
     async def recording_ready(self, subject: str, data: dict[str, Any]) -> None:
         recording = parse_recording_ready(subject, data, self.calls.server_call_ids)
@@ -496,8 +527,7 @@ class Calling:
         await self.hooks.on_call_event(active.context(), event)
 
     async def _start_recording(self, active: ActiveCall) -> None:
-        container = self.settings.recording_container_url
-        if container is None:
+        if self.settings.recording_storage_account_url is None:
             logger.info("Call %s: recording is off", active.call_id)
             active.recording = "off"
             return
@@ -507,9 +537,7 @@ class Calling:
             return
         try:
             recording_id = await self.control.start_recording(
-                active.server_call_id,
-                callback_url=active.callback_url,
-                container_url=container,
+                active.server_call_id, callback_url=active.callback_url
             )
         except Exception as exc:
             # The call goes on unrecorded; `recording` tells the hooks so.
@@ -532,6 +560,7 @@ class Calling:
             await self._hang_up(active)
             await line.close()
             self.calls.remove(active)
+            await self._abandon(active, "voice_unavailable")
             return
         caller_id = active.caller_id
         tapped = TranscriptTap(
@@ -570,18 +599,47 @@ class Calling:
                 else:
                     await self._hang_up(active)
                 await line.close()
-        if record is not None:
-            await self._finished(record, active.context())
+            # Also when the app shuts down mid-call, so that the call's row is closed.
+            if record is None:
+                await self._abandon(active, "failed")
+            else:
+                await self._finished(active, record)
 
-    async def _finished(self, record: CallRecord, context: CallContext) -> None:
-        """Tell every finish listener, then the app's own hook, that the call is over."""
-        for hook in (*self.hooks.finish_listeners, self.hooks.on_call_finished):
+    async def _finished(self, active: ActiveCall, record: CallRecord) -> None:
+        """Tell every finish listener, then the app's own hook, that the call is over; at
+        most `FINISH_TIMEOUT_SECONDS`, shielded, because the app may be shutting down."""
+        active.finished = True
+        context = active.context()
+        with anyio.move_on_after(FINISH_TIMEOUT_SECONDS, shield=True) as scope:
+            for hook in (*self.hooks.finish_listeners, self.hooks.on_call_finished):
+                try:
+                    await hook(record, context)
+                except Exception as exc:
+                    logger.error(
+                        "Call %s: finishing the call failed: %s",
+                        context.call_id,
+                        type(exc).__name__,
+                    )
+        if scope.cancelled_caught:
+            logger.error("Call %s: finishing the call took too long; gave up", context.call_id)
+
+    async def _abandon(self, active: ActiveCall, reason: OutcomeDetail) -> None:
+        """Tell the app, once, that an answered call ended without a record. Shielded: it
+        runs as the call is removed, which stops the call's watchdog, and as the app shuts
+        down."""
+        if active.finished:
+            return
+        active.finished = True
+        abandoned = AbandonedCall(active.context(), reason, self.clock.now())
+        with anyio.move_on_after(FINISH_TIMEOUT_SECONDS, shield=True) as scope:
             try:
-                await hook(record, context)
+                await self.hooks.on_call_abandoned(abandoned)
             except Exception as exc:
                 logger.error(
-                    "Call %s: finishing the call failed: %s", context.call_id, type(exc).__name__
+                    "Call %s: finishing the call failed: %s", active.call_id, type(exc).__name__
                 )
+        if scope.cancelled_caught:
+            logger.error("Call %s: finishing the call took too long; gave up", active.call_id)
 
     async def _hang_up(self, active: ActiveCall) -> None:
         """Hang up for everyone, once; not a call that was never answered or is over."""

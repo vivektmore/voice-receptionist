@@ -15,7 +15,7 @@ Copy `.env.example` to `.env` and fill in:
 | `ACS_RESOURCE_ID` | The audience of Call Automation's tokens; see step 4. |
 | `VOICE_LIVE_ENDPOINT`, `VOICE_LIVE_API_KEY` | Your Azure AI Voice Live endpoint and key. |
 | `PUBLIC_BASE_URL` | The tunnel's https address, from step 2, such as `https://<tunnel-id>.devtunnels.ms`. |
-| `RECORDING_CONTAINER_URL` | Optional. A Blob container URL, `https://<account>.blob.core.windows.net/<container>`. The ACS resource's managed identity needs the Storage Blob Data Contributor role on it. Leave it empty to record nothing. |
+| `RECORDING_STORAGE_ACCOUNT_URL`, `RECORDING_CONTAINER` | Optional. A Blob Storage account, `https://<account>.blob.core.windows.net`, and a container in it (`recordings` by default). The app copies each recording there from Call Automation and signs in with `DefaultAzureCredential`: locally your `az login`, when deployed its managed identity. That identity needs the Storage Blob Data Contributor role on the container. Leave the account empty to record nothing. |
 | `ACS_PHONE_NUMBER`, `ALLOWED_CALLER_NUMBERS` | Optional, for phone calls: the clinic number and the callers allowed to reach it, in E.164 form (`+12125550100`). An empty allow list lets no phone call through. |
 
 ## 2. Start the app and a public tunnel
@@ -105,7 +105,16 @@ Every call ends after `MAX_CALL_SECONDS` (at most 300) from when it was answered
 4. If nobody answers in time, the receptionist takes a message, and the handoff is listed
    under missed handoffs on the front desk page, with its summary, for a callback.
 
-## 7. Place a phone call
+## 7. Look over the calls
+
+Open `<PUBLIC_BASE_URL>/calls?key=<ACCESS_KEY>`. The page lists every call, newest first,
+with its time, channel, outcome, duration, p50/p95 response latency, cost (a dash until the
+Voice Live prices are set) and handoff status. Open a call for its transcript and, once
+Call Automation has delivered it, its recording, which plays through the app: the browser
+never sees where it is stored. A call whose media never connected shows as an error,
+"never connected".
+
+## 8. Place a phone call
 
 With `ACS_PHONE_NUMBER` and `ALLOWED_CALLER_NUMBERS` set, call the clinic number from an
 allowed phone: the receptionist answers. A call from any other number is rejected without

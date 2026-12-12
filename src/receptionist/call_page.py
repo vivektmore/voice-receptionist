@@ -56,16 +56,20 @@ PAGE_HEADERS = {
 CALL_SDK_HOSTS = ("*.skype.com", "*.microsoft.com", "*.azure.net", "*.azure.com", "*.office.com")
 
 
-type Asset = Literal["call.html", "call.js", "front-desk.html", "front-desk.js"]
+type Asset = Literal["call.html", "call.js", "front-desk.html", "front-desk.js", "calls.html"]
+
+
+@functools.cache
+def style_hash(page: Asset) -> str:
+    """The CSP source for the page's one inline <style> block, which is allowed by its hash."""
+    style = asset(page).split("<style>", 1)[1].split("</style>", 1)[0]
+    return f"'sha256-{base64.b64encode(hashlib.sha256(style.encode()).digest()).decode()}'"
 
 
 @functools.cache
 def content_security_policy(page: Asset, own_socket: str | None = None) -> str:
-    """The policy for one of the owner's pages; `own_socket` is the origin of this app's
-    own WebSocket, if the page opens one."""
-    # The page's one inline <style> block, allowed by its hash.
-    style = asset(page).split("<style>", 1)[1].split("</style>", 1)[0]
-    style_hash = base64.b64encode(hashlib.sha256(style.encode()).digest())
+    """The policy for one of the owner's calling pages; `own_socket` is the origin of this
+    app's own WebSocket, if the page opens one."""
     connect = " ".join(
         f"{scheme}://{host}" for host in CALL_SDK_HOSTS for scheme in ("https", "wss")
     )
@@ -74,7 +78,7 @@ def content_security_policy(page: Asset, own_socket: str | None = None) -> str:
         [
             "default-src 'self'",
             "script-src 'self' https://cdn.jsdelivr.net",
-            f"style-src 'self' 'sha256-{style_hash.decode()}'",
+            f"style-src 'self' {style_hash(page)}",
             f"connect-src {own} {connect}",
             "img-src 'self' data:",
             "media-src 'self' blob:",

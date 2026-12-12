@@ -2,6 +2,7 @@
 of Call Automation's tokens. Nothing here touches the network."""
 
 import time
+from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -26,7 +27,8 @@ KEY_ID = "test-key"
 @dataclass
 class FakeCallControl:
     """Records every request; each answered call gets connection `connection-<n>` and
-    server call `server-call-<n>`."""
+    server call `server-call-<n>`. Recording files are served from `recording_files`, by
+    location, in chunks."""
 
     answers: list[dict[str, str]] = field(default_factory=list)
     rejects: list[str] = field(default_factory=list)
@@ -36,6 +38,9 @@ class FakeCallControl:
     cancelled_rings: list[tuple[str, str]] = field(default_factory=list)
     removed: list[tuple[str, str]] = field(default_factory=list)
     recordings: list[dict[str, str]] = field(default_factory=list)
+    recording_files: dict[str, list[bytes]] = field(default_factory=dict)
+    downloaded: list[str] = field(default_factory=list)
+    deleted_recordings: list[str] = field(default_factory=list)
     closed: bool = False
 
     async def answer(
@@ -96,17 +101,17 @@ class FakeCallControl:
     ) -> None:
         self.removed.append((call_connection_id, target_raw_id))
 
-    async def start_recording(
-        self, server_call_id: str, *, callback_url: str, container_url: str
-    ) -> str:
-        self.recordings.append(
-            {
-                "server_call_id": server_call_id,
-                "callback_url": callback_url,
-                "container_url": container_url,
-            }
-        )
+    async def start_recording(self, server_call_id: str, *, callback_url: str) -> str:
+        self.recordings.append({"server_call_id": server_call_id, "callback_url": callback_url})
         return f"recording-{len(self.recordings)}"
+
+    async def download_recording(self, location: str) -> AsyncIterator[bytes]:
+        self.downloaded.append(location)
+        for chunk in self.recording_files[location]:
+            yield chunk
+
+    async def delete_recording(self, location: str) -> None:
+        self.deleted_recordings.append(location)
 
     async def aclose(self) -> None:
         self.closed = True

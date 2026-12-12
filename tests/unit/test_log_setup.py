@@ -1,5 +1,7 @@
 """Process-wide logging setup, done once at the entry points."""
 
+import io
+import json
 import logging
 from collections.abc import Iterator
 from typing import Any
@@ -8,8 +10,18 @@ import pytest
 
 from receptionist import voice_session
 from receptionist.config import Settings
-from receptionist.log_setup import configure_logging
+from receptionist.log_setup import APP_LOGGER, JsonFormatter, configure_logging
 from receptionist.server import build_app
+
+
+@pytest.fixture(autouse=True)
+def app_logger() -> Iterator[logging.Logger]:
+    """The app's logger as it was, after each test: other tests capture its records."""
+    app = logging.getLogger(APP_LOGGER)
+    handlers, level = list(app.handlers), app.level
+    yield app
+    app.handlers[:] = handlers
+    app.setLevel(level)
 
 
 @pytest.fixture
@@ -63,3 +75,32 @@ async def test_opening_a_connection_leaves_logging_alone(
     await voice_session.sdk_connector(settings)()
 
     assert sdk_logger.level == logging.DEBUG
+
+
+def test_the_apps_own_logs_are_json_lines(app_logger: logging.Logger) -> None:
+    configure_logging()
+    configure_logging()  # the entry points may both run in one process
+
+    [handler] = [h for h in app_logger.handlers if isinstance(h.formatter, JsonFormatter)]
+    assert app_logger.level == logging.INFO
+    stream = io.StringIO()
+    handler.setStream(stream)  # type: ignore[attr-defined]
+    logger = logging.getLogger("receptionist.calls_log")
+    logger.debug("not shown")
+    logger.info("Call %s finished", 3, extra={"fields": {"call_id": 3, "cost_usd": None}})
+    try:
+        raise ValueError("a caller's words")
+    except ValueError:
+        logger.exception("Call %s: it failed", 3)
+
+    finished, failed = (json.loads(line) for line in stream.getvalue().splitlines())
+    assert finished.pop("time")
+    assert finished == {
+        "level": "INFO",
+        "logger": "receptionist.calls_log",
+        "message": "Call 3 finished",
+        "call_id": 3,
+        "cost_usd": None,
+    }
+    assert (failed["level"], failed["error"]) == ("ERROR", "ValueError")
+    assert "a caller's words" not in stream.getvalue()

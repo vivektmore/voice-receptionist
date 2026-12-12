@@ -58,7 +58,11 @@ class Settings(BaseSettings):
     handoff_ring_seconds: int = Field(default=20, gt=0)
     max_call_seconds: int = Field(default=MAX_CALL_SECONDS_CAP, gt=0, le=MAX_CALL_SECONDS_CAP)
 
-    recording_container_url: str | None = None
+    # Where call recordings are kept: a Blob Storage account's URL, reached with the app's
+    # managed identity (no keys), and a container in it. Without the account calls are not
+    # recorded.
+    recording_storage_account_url: str | None = None
+    recording_container: str = Field(default="recordings", min_length=3, max_length=63)
     public_base_url: str
 
     @field_validator("access_key")

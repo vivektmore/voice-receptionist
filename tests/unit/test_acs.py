@@ -48,17 +48,24 @@ def keys() -> CallAutomationKeys:
 
 
 class Reply(AsyncHttpResponseImpl):
+    """A canned reply: JSON, or raw bytes (a recording file)."""
+
     def __init__(self, request: HttpRequest, status: int, body: Any) -> None:
+        raw = isinstance(body, bytes)
+        content_type = "application/octet-stream" if raw else "application/json"
         super().__init__(
             request=request,
             internal_response=None,
             status_code=status,
-            headers={"Content-Type": "application/json"},
+            headers={"Content-Type": content_type},
             reason="",
-            content_type="application/json",
+            content_type=content_type,
             stream_download_generator=None,
         )
-        self._content = b"" if body is None else json.dumps(body).encode()
+        if raw:
+            self._content = body
+        else:
+            self._content = b"" if body is None else json.dumps(body).encode()
         self._is_closed = True
 
     async def read(self) -> bytes:
@@ -153,7 +160,6 @@ async def test_rejecting_hanging_up_and_recording() -> None:
     recording_id = await control.start_recording(
         "server-call-1",
         callback_url="https://receptionist.example.com/api/events/callback?call=1&token=t",
-        container_url="https://storage.example.com/recordings",
     )
     await control.aclose()
 
@@ -173,11 +179,25 @@ async def test_rejecting_hanging_up_and_recording() -> None:
     assert body["recordingContentType"] == "audio"
     assert body["recordingChannelType"] == "mixed"
     assert body["recordingFormatType"] == "mp3"
-    assert body["externalStorage"] == {
-        "recordingStorageKind": "azureBlobStorage",
-        "recordingDestinationContainerUrl": "https://storage.example.com/recordings",
-    }
+    assert "externalStorage" not in body  # kept by Call Automation until the app copies it
     assert transport.closed
+
+
+async def test_a_recording_is_downloaded_and_deleted_through_the_sdk() -> None:
+    # Call Automation's recording files live on its own media hosts, which the SDK checks.
+    content = "https://example.asm.skype.com/v1/objects/document-0/content/audio"
+    delete = "https://example.asm.skype.com/v1/objects/document-0"
+    transport = FakeTransport((200, b"ID3 audio"), (200, None))
+    control = SdkCallControl(CONNECTION_STRING, transport=transport)
+
+    audio = b"".join([chunk async for chunk in control.download_recording(content)])
+    await control.delete_recording(delete)
+    await control.aclose()
+
+    assert audio == b"ID3 audio"
+    download, deletion = transport.requests
+    assert (download.method, download.url) == ("GET", content)
+    assert (deletion.method, deletion.url) == ("DELETE", delete)
 
 
 async def test_ringing_cancelling_removing_and_leaving() -> None:
@@ -512,6 +532,7 @@ def test_a_recording_lists_its_files_in_order_and_finds_its_call() -> None:
                         "index": 0,
                         "contentLocation": "https://storage.example.com/a",
                         "metadataLocation": "https://storage.example.com/a-meta",
+                        "deleteLocation": "https://storage.example.com/a-delete",
                     },
                     "not a chunk",
                 ]
@@ -528,6 +549,7 @@ def test_a_recording_lists_its_files_in_order_and_finds_its_call() -> None:
         "https://storage.example.com/b",
     ]
     assert recording.metadata_locations == ["https://storage.example.com/a-meta"]
+    assert recording.delete_locations == ["https://storage.example.com/a-delete"]
     assert recording.duration_ms == 6620
 
 

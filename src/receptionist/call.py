@@ -50,7 +50,7 @@ from pydantic import BaseModel, ConfigDict, ValidationError
 from sqlalchemy import Engine
 
 from receptionist.config import Settings
-from receptionist.db import CallChannel
+from receptionist.db import CallChannel, CallOutcome
 from receptionist.handoff_policy import (
     CallState,
     HandoffReason,
@@ -123,7 +123,6 @@ _NOT_ATTEMPTED = frozenset({"InvalidArguments", "UnknownTool"})
 
 type TransferReason = Literal["emergency", "asked_for_person", "cannot_help"]
 type SummaryReason = HandoffReason | TransferReason
-type CallOutcome = Literal["completed", "handed_off", "missed_handoff", "time_limit", "error"]
 type HandoffOutcome = Literal["answered", "missed"]
 type ToolInvoker = Callable[[int, str, dict[str, Any]], Awaitable[ToolReply]]
 type AudioSink = Callable[[bytes], Awaitable[None]]
@@ -184,6 +183,10 @@ class CallRecord(_Record):
     ended. `handoff` is set whenever a handoff was decided, also when it was never answered
     (outcome `missed_handoff`, so the front desk can call back) or the call ended first.
     `cost_usd` is None when no prices are configured, so an unpriced call never reads $0.
+    `turn_latencies_ms` holds each timed turn's latency (the caller's end of speech to the
+    agent's first audio); `latency_ms_p50` and `latency_ms_p95` are their nearest-rank
+    percentiles (`percentile`): None without a timed turn, and that turn's own latency with
+    one. `patient_id` is the patient the call identified, if any.
     """
 
     call_id: int
@@ -198,6 +201,8 @@ class CallRecord(_Record):
     latency_ms_p95: int | None
     usage: TokenUsage
     cost_usd: Decimal | None
+    turn_latencies_ms: list[int] = []
+    patient_id: int | None = None
 
     @property
     def handoff_reason(self) -> SummaryReason | None:
@@ -471,6 +476,8 @@ class CallOrchestrator:
             latency_ms_p95=percentile(self._latencies, 95),
             usage=self._usage,
             cost_usd=cost,
+            turn_latencies_ms=list(self._latencies),
+            patient_id=self._patient_id,
         )
         logger.info(
             "Call %s ended: outcome=%s handoff_reason=%s duration_s=%.1f latency_ms_p50=%s "

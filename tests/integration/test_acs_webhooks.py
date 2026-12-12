@@ -60,7 +60,7 @@ from receptionist.voice_session import (
 CLINIC_NUMBER = "+12125550100"
 ALLOWED_CALLER = "+12125550142"
 STRANGER = "+12125550199"
-CONTAINER_URL = "https://storage.example.com/recordings"
+STORAGE_URL = "https://storage.example.com"  # a placeholder: never a real account
 NOTICE = (
     "Swanvik Dental Studio is a fictional dental clinic used as the reference business; "
     "all data is synthetic."
@@ -88,7 +88,7 @@ def keys() -> CallAutomationKeys:
 @pytest.fixture
 def calling_settings(settings: Settings) -> Settings:
     return settings.model_copy(
-        update={"acs_resource_id": RESOURCE_ID, "recording_container_url": CONTAINER_URL}
+        update={"acs_resource_id": RESOURCE_ID, "recording_storage_account_url": STORAGE_URL}
     )
 
 
@@ -438,11 +438,7 @@ def test_callbacks_need_call_automations_signature_and_the_calls_own_token(
 
     assert client.post(good, json=body, headers=keys.header()).status_code == 200
     assert control(client.app).recordings == [  # type: ignore[arg-type]
-        {
-            "server_call_id": "server-call-1",
-            "callback_url": answer["callback_url"],
-            "container_url": CONTAINER_URL,
-        }
+        {"server_call_id": "server-call-1", "callback_url": answer["callback_url"]}
     ]
 
 
@@ -808,7 +804,7 @@ def test_a_failed_answer_leaves_nothing_behind(
     assert "Call 1: answering failed: RuntimeError" in caplog.text
 
 
-def test_recording_stays_off_without_a_container(
+def test_recording_stays_off_without_recording_storage(
     settings: Settings, engine: Engine, keys: CallAutomationKeys, hooks: Hooks
 ) -> None:
     app = make_app(

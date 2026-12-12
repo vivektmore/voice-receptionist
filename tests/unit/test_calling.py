@@ -13,6 +13,7 @@ from receptionist.acs import AcsTokenVerifier, CallbackEvent, IncomingCall, Part
 from receptionist.call import CallRecord, HandoffSummary, TokenUsage, TranscriptTurn
 from receptionist.calling import (
     BRIDGE_TIMEOUT_SECONDS,
+    AbandonedCall,
     ActiveCall,
     Admission,
     CallContext,
@@ -21,6 +22,7 @@ from receptionist.calling import (
     CallRegistry,
     _close_quietly,
     admit,
+    log_abandoned_call,
     log_call_event,
     log_finished_call,
     log_recording,
@@ -407,7 +409,7 @@ async def test_a_recording_that_cannot_start_marks_the_call_not_recorded(
 ) -> None:
     calling = answering_calling(settings)
     calling.settings = calling.settings.model_copy(
-        update={"recording_container_url": "https://storage.example.com/recordings"}
+        update={"recording_storage_account_url": "https://storage.example.com"}
     )
 
     async def failing_recording(*args: object, **kwargs: object) -> str:
@@ -429,7 +431,7 @@ async def test_a_recording_that_cannot_start_marks_the_call_not_recorded(
 async def test_a_call_without_its_server_call_id_is_not_recorded(settings: Settings) -> None:
     calling = answering_calling(settings)
     calling.settings = calling.settings.model_copy(
-        update={"recording_container_url": "https://storage.example.com/recordings"}
+        update={"recording_storage_account_url": "https://storage.example.com"}
     )
     active = ActiveCall(
         call_id=9, channel="phone", caller_id=None, callback_url="", recording="pending"
@@ -734,12 +736,67 @@ async def test_every_finish_listener_and_the_app_hook_hear_of_a_finished_call(
     calling = make_calling(settings)
     calling.hooks.finish_listeners.extend([failing, listening])
     calling.hooks.on_call_finished = app_hook
+    record, _ = finished()
+    active = ActiveCall(call_id=4, channel="phone", caller_id=None, callback_url="")
 
     with anyio.fail_after(5):
-        await calling._finished(*finished())
+        await calling._finished(active, record)
 
     assert heard == ["failing", "listener 4", "app 4"]
     assert caplog.text.count("Call 4: finishing the call failed: RuntimeError") == 2
+    assert active.finished
+
+
+@pytest.mark.anyio
+async def test_a_call_ended_without_a_record_is_abandoned_once(
+    settings: Settings, caplog: pytest.LogCaptureFixture
+) -> None:
+    """However many ways a call that never bridged is ended (its watchdog, Call Automation
+    saying it disconnected), the app hears of it once, with when and why."""
+    caplog.set_level(logging.INFO, logger="receptionist.calling")
+    calling = make_calling(settings)
+    calling.clock = FakeClock()
+    heard: list[AbandonedCall] = []
+
+    async def abandoned(call: AbandonedCall) -> None:
+        heard.append(call)
+
+    calling.hooks.on_call_abandoned = abandoned
+    active = ActiveCall(
+        call_id=6, channel="browser", caller_id=None, callback_url="", call_connection_id="c-6"
+    )
+    calling.calls.add(active)
+
+    with anyio.fail_after(5):
+        await calling._end(active)
+        await calling._end(active)
+
+    [call] = heard
+    assert (call.context.call_id, call.reason, call.ended_at) == (6, "never_connected", START)
+    assert calling.calls.get(6) is None
+
+    calling.hooks.on_call_abandoned = log_abandoned_call
+    other = ActiveCall(call_id=7, channel="phone", caller_id=None, callback_url="")
+    await calling._abandon(other, "voice_unavailable")
+    assert "Call 7 ended without a record (phone): voice_unavailable" in caplog.text
+
+
+@pytest.mark.anyio
+async def test_an_abandon_hook_that_fails_is_logged(
+    settings: Settings, caplog: pytest.LogCaptureFixture
+) -> None:
+    calling = make_calling(settings)
+
+    async def failing(call: AbandonedCall) -> None:
+        raise RuntimeError("database down")
+
+    calling.hooks.on_call_abandoned = failing
+    active = ActiveCall(call_id=8, channel="phone", caller_id=None, callback_url="")
+
+    with anyio.fail_after(5):
+        await calling._abandon(active, "failed")
+
+    assert "Call 8: finishing the call failed: RuntimeError" in caplog.text
 
 
 def test_each_calling_service_has_its_own_finish_listeners() -> None:

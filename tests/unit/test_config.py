@@ -110,7 +110,8 @@ def test_load_settings_reads_environment(full_env: pytest.MonkeyPatch) -> None:
     assert settings.max_call_seconds == 300
     assert settings.handoff_ring_seconds == 20
     assert settings.acs_phone_number is None
-    assert settings.recording_container_url is None
+    assert settings.recording_storage_account_url is None
+    assert settings.recording_container == "recordings"
     assert settings.allowed_caller_numbers == []
 
 
@@ -171,14 +172,14 @@ def test_empty_values_in_dotenv_fall_back_to_defaults(
     clean_env: pytest.MonkeyPatch, required_env: dict[str, str]
 ) -> None:
     lines = [f"{name}={value}" for name, value in required_env.items()]
-    lines += ["ACS_PHONE_NUMBER=", "RECORDING_CONTAINER_URL=", "MAX_CALL_SECONDS="]
+    lines += ["ACS_PHONE_NUMBER=", "RECORDING_STORAGE_ACCOUNT_URL=", "MAX_CALL_SECONDS="]
     Path(".env").write_text("\n".join(lines) + "\n")
 
     settings = load_settings()
 
     assert settings.database_url == required_env["DATABASE_URL"]
     assert settings.acs_phone_number is None
-    assert settings.recording_container_url is None
+    assert settings.recording_storage_account_url is None
     assert settings.max_call_seconds == 300
 
 

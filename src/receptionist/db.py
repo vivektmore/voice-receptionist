@@ -33,7 +33,14 @@ ProviderRole = Literal["dentist", "hygienist"]
 AppointmentTypeCode = Literal["cleaning", "checkup", "emergency_exam"]
 AppointmentStatus = Literal["booked", "cancelled"]
 CallChannel = Literal["browser", "phone"]
+CallOutcome = Literal["completed", "handed_off", "missed_handoff", "time_limit", "error"]
+# Why a call that never reached its end in the orchestrator ended (its outcome is "error").
+OutcomeDetail = Literal["never_connected", "voice_unavailable", "failed"]
 HandoffStatus = Literal["answered", "missed"]
+# "off" (recording was off), "failed" (it never started), "started" (the file is on its
+# way), "stored" (copied to the app's storage, under `recording_key`), "not_stored" (the
+# file came but could not be kept).
+RecordingState = Literal["off", "failed", "started", "stored", "not_stored"]
 
 # Explicit constraint names keep the hand-written migration and these models in step.
 NAMING_CONVENTION = {
@@ -114,10 +121,16 @@ class Appointment(Base):
 
 
 class Call(Base):
+    """One call, from its row made on answering to its record when it ends. Metrics are
+    filled in when the call ends; `outcome` stays null while it is in progress."""
+
     __tablename__ = "calls"
     __table_args__ = (
         CheckConstraint(_one_of("channel", CallChannel), name="channel"),
         CheckConstraint(_one_of("handoff_status", HandoffStatus), name="handoff_status"),
+        CheckConstraint(_one_of("outcome", CallOutcome), name="outcome"),
+        CheckConstraint(_one_of("outcome_detail", OutcomeDetail), name="outcome_detail"),
+        CheckConstraint(_one_of("recording_status", RecordingState), name="recording_status"),
         Index(None, "started_at"),
     )
 
@@ -125,13 +138,24 @@ class Call(Base):
     channel: Mapped[CallChannel] = mapped_column(String(16))
     started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
     ended_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
-    outcome: Mapped[str | None] = mapped_column(String(64))
-    recording_url: Mapped[str | None] = mapped_column(String(2048))
+    outcome: Mapped[CallOutcome | None] = mapped_column(String(64))
+    outcome_detail: Mapped[OutcomeDetail | None] = mapped_column(String(32))
+    duration_seconds: Mapped[Decimal | None] = mapped_column(Numeric(8, 3))
+    # The patient the call identified, if any: the only personal reference a call keeps
+    # outside its transcript and handoff summary.
+    patient_id: Mapped[int | None] = mapped_column(Integer)
+    # The recording's key in the app's recording storage: never a URL.
+    recording_key: Mapped[str | None] = mapped_column(String(1024))
+    recording_status: Mapped[RecordingState | None] = mapped_column(String(16))
     transcript: Mapped[list[dict[str, Any]]] = mapped_column(
         JSONB, default=list, server_default="[]"
     )
     latency_ms_p50: Mapped[int | None] = mapped_column(Integer)
     latency_ms_p95: Mapped[int | None] = mapped_column(Integer)
+    turns_timed: Mapped[int | None] = mapped_column(Integer)
+    input_audio_tokens: Mapped[int | None] = mapped_column(Integer)
+    output_audio_tokens: Mapped[int | None] = mapped_column(Integer)
+    text_tokens: Mapped[int | None] = mapped_column(Integer)
     cost_usd: Mapped[Decimal | None] = mapped_column(Numeric(10, 4))
     handoff_summary: Mapped[dict[str, Any] | None] = mapped_column(JSONB)
     handoff_status: Mapped[HandoffStatus | None] = mapped_column(String(16))

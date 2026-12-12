@@ -5,7 +5,8 @@
 - The tokens Call Automation signs its callbacks and media connections with (RS256, issuer
   `ISSUER`, audience: the ACS resource id), checked against its published keys.
 - The media WebSocket's JSON messages: caller audio in, agent audio and `StopAudio` out.
-- `CallControl` (answer, reject, hang up or leave, ring someone in, record) and
+- `CallControl` (answer, reject, hang up or leave, ring someone in, record, fetch and
+  delete a recording's files) and
   `IdentityIssuer` (ACS identities and VoIP tokens for the call page and the front desk),
   with implementations over the official SDKs.
 
@@ -17,8 +18,8 @@ import binascii
 import json
 import logging
 import re
-from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from collections.abc import AsyncIterator, Mapping, Sequence
+from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from typing import Any, Protocol
 
@@ -26,7 +27,6 @@ import anyio
 import jwt
 from azure.communication.callautomation import (
     AudioFormat,
-    AzureBlobContainerRecordingStorage,
     CallRejectReason,
     CommunicationUserIdentifier,
     MediaStreamingAudioChannelType,
@@ -97,8 +97,9 @@ class IncomingCall:
 
 @dataclass(frozen=True, slots=True)
 class RecordingReady:
-    """A recording's files are stored. `call_id` is ours, when this process answered the
-    call; the locations are links to the stored audio, so they are never logged."""
+    """A recording's files are ready in Call Automation's own storage, to fetch and then
+    delete through `CallControl`. `call_id` is ours, when this process answered the call; the
+    locations are links to the recorded audio, so they are never logged."""
 
     call_id: int | None
     server_call_id: str
@@ -106,6 +107,7 @@ class RecordingReady:
     content_locations: list[str]
     metadata_locations: list[str]
     duration_ms: int | None
+    delete_locations: list[str] = field(default_factory=list)
 
 
 @dataclass(frozen=True, slots=True)
@@ -185,6 +187,9 @@ def parse_recording_ready(
             location for chunk in ordered if (location := _text(chunk.get("metadataLocation")))
         ],
         duration_ms=duration if isinstance(duration, int) else None,
+        delete_locations=[
+            location for chunk in ordered if (location := _text(chunk.get("deleteLocation")))
+        ],
     )
 
 
@@ -361,11 +366,19 @@ class CallControl(Protocol):
         self, call_connection_id: str, target_raw_id: str, *, operation_context: str
     ) -> None: ...
 
-    async def start_recording(
-        self, server_call_id: str, *, callback_url: str, container_url: str
-    ) -> str:
-        """Record the call's mixed audio as MP3 into our own Blob container; returns the
-        recording id."""
+    async def start_recording(self, server_call_id: str, *, callback_url: str) -> str:
+        """Record the call's mixed audio as MP3, kept by Call Automation until the app has
+        copied it; returns the recording id. `RecordingFileStatusUpdated` says when the
+        file is ready."""
+        ...
+
+    def download_recording(self, location: str) -> AsyncIterator[bytes]:
+        """The bytes of a recording file, from a location `RecordingFileStatusUpdated`
+        gave."""
+        ...
+
+    async def delete_recording(self, location: str) -> None:
+        """Delete a recording from Call Automation's storage, by its delete location."""
         ...
 
     async def aclose(self) -> None: ...
@@ -469,18 +482,27 @@ class SdkCallControl:
             CommunicationUserIdentifier(target_raw_id), operation_context=operation_context
         )
 
-    async def start_recording(
-        self, server_call_id: str, *, callback_url: str, container_url: str
-    ) -> str:
+    async def start_recording(self, server_call_id: str, *, callback_url: str) -> str:
         properties = await self._calls().start_recording(
             server_call_id=server_call_id,
             recording_state_callback_url=callback_url,
             recording_content_type=RecordingContent.AUDIO,
             recording_channel_type=RecordingChannel.MIXED,
             recording_format_type=RecordingFormat.MP3,
-            recording_storage=AzureBlobContainerRecordingStorage(container_url),
         )
         return str(properties.recording_id)
+
+    async def download_recording(self, location: str) -> AsyncIterator[bytes]:
+        # The SDK types its result as the bytes, but hands back the streamed HTTP response.
+        response: Any = await self._calls().download_recording(location)
+        try:
+            async for chunk in response.iter_bytes():
+                yield chunk
+        finally:
+            await response.close()
+
+    async def delete_recording(self, location: str) -> None:
+        await self._calls().delete_recording(location)
 
     async def aclose(self) -> None:
         if self._client is not None:
