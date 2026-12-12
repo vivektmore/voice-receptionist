@@ -47,10 +47,12 @@ handoff rings the front desk page into the call; recordings are copied to Blob S
 git clone https://github.com/vivektmore/voice-receptionist.git && cd voice-receptionist
 uv sync --locked
 uv run pytest
+uv run python evals/run.py --offline
 ```
 
-The tests need no Azure account (integration tests use Docker for a throwaway Postgres; skip
-them with `-m "not integration"`). To place a real call, see
+The tests and the offline scripted conversations need no Azure account (both use Docker for
+a throwaway Postgres; skip the integration tests with `-m "not integration"`). The
+conversations are described in [evals/README.md](evals/README.md). To place a real call, see
 [docs/running-locally.md](docs/running-locally.md); to deploy, [docs/deploying.md](docs/deploying.md).
 
 ## What breaks and how it's handled
@@ -74,15 +76,19 @@ them with `-m "not integration"`). To place a real call, see
 
 ## Numbers
 
-Measured on 2026-12-12 with `uv run pytest --cov`:
+Measured on 2026-12-12:
 
 | Measure | Value |
 |---|---|
-| Tests | 601 passed |
+| Tests (`uv run pytest --cov`) | 615 passed |
 | Line and branch coverage | 99.66% (gate: 80%) |
+| Scripted conversations, offline (`uv run python evals/run.py --offline`) | 18 of 18 pass |
 
-Response latency (p50/p95), cost per call and scripted-conversation scores come from the
-first live run against Azure and will be added here with their date.
+The offline conversations check the call flow and the tools (tool order and results, the
+confirm step, the database afterwards, the handoff and the fixed lines) against scripted
+agent turns; they do not measure the model. Live scenario scores, response latency
+(p50/p95) and cost per call come from the first live run against Azure (`--live`) and will
+be added here with their date.
 
 ## Tech stack
 
@@ -105,6 +111,7 @@ src/receptionist/   the app: calls, voice session, tools, front desk, calls page
 migrations/         Alembic migrations
 scripts/            synthetic data seeding
 tests/              unit and integration tests, and fakes for every Azure service
+evals/              scripted conversations: 18 scenarios, run offline in CI and live by hand
 infra/              Terraform for Azure
 docs/               running locally, deploying, and the decision records
 ```
