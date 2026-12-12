@@ -428,7 +428,7 @@ class CallOrchestrator:
         self._responding = False
         self._caller_speaking = False
         self._answering = 0
-        self._caller_turns = 0  # times the caller started speaking
+        self._caller_turns = 0  # caller turns seen (speech starts and final transcripts)
         self._activity = 0
         self._line: list[str] = []  # the words of the line the agent is saying, if any
         self._line_heard = False
@@ -711,6 +711,8 @@ class CallOrchestrator:
             case ResponseDone():
                 self._responding = False
             case UserTranscript(text=text, final=True):
+                # A turn may come as its transcript alone (typed input has no speech events).
+                self._caller_turns += 1
                 self._caller_speaking = False
                 self._turn("caller", text)
             case UserTranscript():

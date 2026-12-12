@@ -1680,6 +1680,47 @@ async def test_caller_speech_restarts_the_silence_and_a_later_silence_is_asked_a
     assert session.conflicts == []
 
 
+async def test_a_caller_heard_only_by_their_transcript_also_counts_as_answering(
+    settings: Settings,
+) -> None:
+    # A turn the service reports with a final transcript alone (as typed input does) is
+    # still the caller answering the re-prompt.
+    clock = FakeClock()
+    answered = anyio.Event()
+    session = Script(
+        [
+            *echo(GREETING),
+            *echo(REPROMPT_LINE),
+            UserTranscript("Yes, I'm here.", final=True),
+            *echo("Great. How can I help?"),
+        ],
+        hang=True,
+    )
+    session.wait_before = {0: session.spoken(GREETING), 3: session.spoken(REPROMPT_LINE)}
+    session.wait_before[6] = answered
+    orchestrator = make(
+        session,
+        settings,
+        clock=clock,
+        greeting=GREETING,
+        silence_seconds=SILENCE_REPROMPT_SECONDS,
+    )
+    call_ = Timed(orchestrator, FrontDesk(session))
+
+    with anyio.fail_after(WAIT):
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(call_)
+            await clock.advance(0)
+            await clock.advance(SILENCE_REPROMPT_SECONDS + 1)
+            assert session.said == [GREETING, REPROMPT_LINE]
+            answered.set()
+            await clock.advance(0)
+            await clock.advance(SILENCE_REPROMPT_SECONDS + 1)
+            # Asked again, not ended: the transcript was an answer.
+            assert session.said == [GREETING, REPROMPT_LINE, REPROMPT_LINE]
+            tg.cancel_scope.cancel()
+
+
 async def test_no_re_prompt_while_the_agent_is_still_talking(settings: Settings) -> None:
     clock = FakeClock()
     long_reply = bytes(ONE_SECOND * 20)
