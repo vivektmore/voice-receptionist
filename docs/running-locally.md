@@ -97,7 +97,8 @@ Every call ends after `MAX_CALL_SECONDS` (at most 300) from when it was answered
 
 1. In a second browser window, open `<PUBLIC_BASE_URL>/front-desk?key=<ACCESS_KEY>` and
    keep it open: it can take calls only while it is open. The first visit makes the front
-   desk's own ACS identity and stores it in the database.
+   desk's own ACS identity and stores it in the database. The page renews its ACS token
+   on its own; while it has lost its connection to ACS its status reads **Disconnected**.
 2. Place a browser call (step 5) and ask for a person. The front desk page shows the
    caller's summary card and rings for `HANDOFF_RING_SECONDS` (20 by default).
 3. Press **Answer**: you talk to the caller, and the receptionist leaves the call.

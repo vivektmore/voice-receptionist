@@ -21,11 +21,21 @@ const REASONS = {
 };
 const RECONNECT_MS = 3000;
 
+// One desk per page: the page tracks a single incoming call and a single call at a time.
 let incomingCall = null;
 let call = null;
+let connected = true; // the CallAgent's connection to ACS
 
 function setStatus(text) {
   statusText.textContent = text;
+}
+
+// What the page is doing, unless it has lost its connection to ACS.
+function showState() {
+  if (!connected) setStatus("Disconnected");
+  else if (call) setStatus("On a call");
+  else if (incomingCall) setStatus("Incoming call");
+  else setStatus("Waiting for calls");
 }
 
 function when(iso) {
@@ -108,7 +118,7 @@ function ready() {
   call = null;
   answerButton.disabled = true;
   hangUpButton.disabled = true;
-  setStatus("Waiting for calls");
+  showState();
 }
 
 async function answer() {
@@ -118,7 +128,7 @@ async function answer() {
     call = await incomingCall.accept({ audioOptions: { muted: false } });
     incomingCall = null;
     hangUpButton.disabled = false;
-    setStatus("On a call");
+    showState();
     clearIncoming();
     call.on("stateChanged", () => {
       if (call && call.state === "Disconnected") ready();
@@ -129,28 +139,41 @@ async function answer() {
   }
 }
 
+// A VoIP token for the front desk's identity. Tokens last an hour, so the credential asks
+// for a new one before each runs out, for as long as the page is open.
+async function fetchToken() {
+  const response = await fetch("/api/front-desk/token", {
+    method: "POST",
+    credentials: "same-origin",
+  });
+  if (!response.ok) {
+    throw new Error(`The token request failed (${response.status}).`);
+  }
+  const { token } = await response.json();
+  return token;
+}
+
 async function start() {
   followEvents();
   try {
-    const response = await fetch("/api/front-desk/token", {
-      method: "POST",
-      credentials: "same-origin",
+    const credential = new AzureCommunicationTokenCredential({
+      token: await fetchToken(),
+      tokenRefresher: fetchToken,
+      refreshProactively: true,
     });
-    if (!response.ok) {
-      throw new Error(`The token request failed (${response.status}).`);
-    }
-    const { token } = await response.json();
     const callClient = new CallClient();
     const deviceManager = await callClient.getDeviceManager();
     await deviceManager.askDevicePermission({ audio: true, video: false });
-    const callAgent = await callClient.createCallAgent(
-      new AzureCommunicationTokenCredential(token),
-      { displayName: "Front desk" },
-    );
+    const callAgent = await callClient.createCallAgent(credential, { displayName: "Front desk" });
+    callAgent.on("connectionStateChanged", ({ newValue }) => {
+      connected = newValue === "Connected";
+      showState();
+    });
+    connected = callAgent.connectionState !== "Disconnected";
     callAgent.on("incomingCall", ({ incomingCall: ringing }) => {
       incomingCall = ringing;
       answerButton.disabled = false;
-      setStatus("Incoming call");
+      showState();
       ringing.on("callEnded", () => {
         if (incomingCall === ringing) ready();
       });
