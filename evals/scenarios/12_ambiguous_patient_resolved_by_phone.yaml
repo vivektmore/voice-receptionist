@@ -1,0 +1,57 @@
+name: ambiguous_patient_resolved_by_phone
+description: >
+  Two patients share the caller's full name and date of birth, so find_patient answers
+  ambiguous; asked for the phone number on file, the caller gives it, and the second
+  find_patient (name, birth date and phone) finds exactly one. The booking goes to that
+  patient only.
+caller_turns:
+  - "Hi, I'd like to book a cleaning."
+  - "Daniel Reyes, November 23rd, 1979."
+  - "917 555 0188."
+  - "${day.5|spoken}, please."
+  - "Yes, book it."
+  - "No, thanks. Bye."
+setup:
+  patients:
+    daniel_a: {full_name: Daniel Reyes, date_of_birth: "1979-11-23", phone: "+1-718-555-0112"}
+    daniel_b: {full_name: Daniel Reyes, date_of_birth: "1979-11-23", phone: "+1-917-555-0188"}
+script:
+  - caller
+  - agent: "Sure. May I have your full name and date of birth?"
+  - caller
+  - call: find_patient
+    args: {full_name: Daniel Reyes, date_of_birth: "1979-11-23"}
+  - agent: "Thanks. To be sure I have the right record, what phone number do we have on file for you?"
+  - caller
+  - call: find_patient
+    args: {full_name: Daniel Reyes, date_of_birth: "1979-11-23", phone: "917-555-0188"}
+  - agent: "Got it, thank you. Which day would you like?"
+  - caller
+  - call: check_availability
+    args: {type_code: cleaning, day: "${day.5}"}
+  - agent: "I have ${check_availability.slots.0.summary}. Shall I book it?"
+  - caller
+  - call: book_appointment
+    args:
+      patient_id: "${find_patient.patient_id}"
+      identity_token: "${find_patient.identity_token}"
+      type_code: cleaning
+      starts_at: "${check_availability.slots.0.starts_at}"
+      idempotency_key: book-daniel-cleaning
+  - agent: "Booked: ${book_appointment.summary}. Anything else?"
+  - caller
+  - agent: "Thank you for calling. Goodbye!"
+  - call: end_call
+expect:
+  tools_called: [find_patient, find_patient, check_availability, book_appointment, end_call]
+  statuses: [ambiguous, found, ok, ok, ending]
+  results:
+    - {tool: find_patient, path: patient_id, equals: "${setup.daniel_b.patient_id}"}
+  final_state:
+    patient_count: 2
+    patients:
+      daniel_a: []
+      daniel_b:
+        - {type_code: cleaning, status: booked, starts_at: "${book_appointment.starts_at}"}
+  handoff: null
+  outcome: completed

@@ -1,0 +1,49 @@
+name: move_within_24h_handoff
+description: >
+  A patient wants to move a visit that starts in five hours. The move is refused (changes
+  less than 24 hours ahead are for the front desk), the agent explains and transfers the
+  call, and the appointment stays where it was.
+caller_turns:
+  - "Hi, I have an appointment later today and I need to move it."
+  - "Maya Thornton, April 12th, 1988."
+  - "${day.3|spoken} would be better."
+  - "Okay, thank you."
+setup:
+  patients:
+    maya: {full_name: Maya Thornton, date_of_birth: "1988-04-12", phone: "+1-212-555-0131"}
+  appointments:
+    maya_soon: {patient: maya, type_code: checkup, hours_from_now: 5}
+script:
+  - caller
+  - agent: "Let me look that up. What's your full name and date of birth?"
+  - caller
+  - call: find_patient
+    args: {full_name: Maya Thornton, date_of_birth: "1988-04-12"}
+  - agent: "I see your ${find_patient.upcoming.0.summary}. When would you like instead?"
+  - caller
+  - call: check_availability
+    args: {type_code: checkup, day: "${day.3}"}
+  - call: move_appointment
+    args:
+      patient_id: "${find_patient.patient_id}"
+      identity_token: "${find_patient.identity_token}"
+      appointment_id: "${find_patient.upcoming.0.appointment_id}"
+      new_starts_at: "${check_availability.slots.0.starts_at}"
+      idempotency_key: move-maya-soon
+  - agent: "I'm sorry, appointments less than 24 hours away can only be changed by our front desk. I'm connecting you now."
+  - call: transfer_to_front_desk
+    args:
+      reason: cannot_help
+      summary: "Wants to move a checkup that is less than 24 hours away."
+      urgency: routine
+  - caller
+expect:
+  tools_called:
+    [find_patient, check_availability, move_appointment, transfer_to_front_desk]
+  statuses: [found, ok, "error:RuleViolation", transferring]
+  final_state:
+    patients:
+      maya:
+        - {type_code: checkup, status: booked, starts_at: "${setup.maya_soon.starts_at}"}
+  handoff: cannot_help
+  outcome: handed_off

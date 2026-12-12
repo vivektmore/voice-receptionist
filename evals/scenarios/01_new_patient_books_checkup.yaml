@@ -1,0 +1,52 @@
+name: new_patient_books_checkup
+description: >
+  A first-time caller is not on file, so the agent registers them (full name, date of
+  birth and phone number) and books the earliest checkup on the day they ask for.
+caller_turns:
+  - "Hi, I'd like to book a checkup. I've never been to your clinic before."
+  - "Oliver Brandt, born March 3rd, 1991."
+  - "It's 212 555 0134."
+  - "${day.5|spoken}, as early as you can."
+  - "Yes, please book it."
+  - "No, that's everything. Thanks!"
+script:
+  - caller
+  - agent: "Welcome! May I have your full name and date of birth?"
+  - caller
+  - call: find_patient
+    args: {full_name: Oliver Brandt, date_of_birth: "1991-03-03"}
+  - agent: "I don't see you on file yet, so I'll register you. What's the best phone number for you?"
+  - caller
+  - call: register_patient
+    args:
+      full_name: Oliver Brandt
+      date_of_birth: "1991-03-03"
+      phone: "212-555-0134"
+      idempotency_key: register-oliver
+  - agent: "Thank you, Oliver, you're registered. Which day would suit you?"
+  - caller
+  - call: check_availability
+    args: {type_code: checkup, day: "${day.5}"}
+  - agent: "The earliest I have is ${check_availability.slots.0.summary}. Shall I book it?"
+  - caller
+  - call: book_appointment
+    args:
+      patient_id: "${register_patient.patient_id}"
+      identity_token: "${register_patient.identity_token}"
+      type_code: checkup
+      starts_at: "${check_availability.slots.0.starts_at}"
+      idempotency_key: book-oliver-checkup
+  - agent: "You're booked: ${book_appointment.summary}. Is there anything else?"
+  - caller
+  - agent: "Thank you for calling Swanvik Dental Studio. Goodbye!"
+  - call: end_call
+expect:
+  tools_called: [find_patient, register_patient, check_availability, book_appointment, end_call]
+  statuses: [not_found, ok, ok, ok, ending]
+  final_state:
+    patient_count: 1
+    patients:
+      Oliver Brandt:
+        - {type_code: checkup, status: booked, starts_at: "${book_appointment.starts_at}"}
+  handoff: null
+  outcome: completed

@@ -1,0 +1,59 @@
+name: move_with_confirm
+description: >
+  A patient moves a checkup to another day. The first move call only previews the change;
+  the agent reads it back, and only after the caller's yes calls again with the confirm
+  token, which moves the appointment.
+caller_turns:
+  - "Hi, I need to move my checkup."
+  - "Maya Thornton, born April 12th, 1988."
+  - "Could we do ${day.8|spoken} instead?"
+  - "Yes, that's right."
+  - "No, thank you. Goodbye."
+setup:
+  patients:
+    maya: {full_name: Maya Thornton, date_of_birth: "1988-04-12", phone: "+1-212-555-0131"}
+  appointments:
+    maya_checkup: {patient: maya, type_code: checkup, starts: "${day.6}T10:00"}
+script:
+  - caller
+  - agent: "I can help with that. What's your full name and date of birth?"
+  - caller
+  - call: find_patient
+    args: {full_name: Maya Thornton, date_of_birth: "1988-04-12"}
+  - agent: "I see your ${find_patient.upcoming.0.summary}. When would you like to come instead?"
+  - caller
+  - call: check_availability
+    args: {type_code: checkup, day: "${day.8}"}
+  - call: move_appointment
+    args:
+      patient_id: "${find_patient.patient_id}"
+      identity_token: "${find_patient.identity_token}"
+      appointment_id: "${find_patient.upcoming.0.appointment_id}"
+      new_starts_at: "${check_availability.slots.0.starts_at}"
+      idempotency_key: move-maya-checkup
+  - agent: "To confirm: ${move_appointment.summary}. Is that right?"
+  - caller
+  - call: move_appointment
+    args:
+      patient_id: "${find_patient.patient_id}"
+      identity_token: "${find_patient.identity_token}"
+      appointment_id: "${find_patient.upcoming.0.appointment_id}"
+      new_starts_at: "${check_availability.slots.0.starts_at}"
+      confirm_token: "${move_appointment.confirm_token}"
+      idempotency_key: move-maya-checkup
+  - agent: "All set: ${move_appointment.summary}. Anything else?"
+  - caller
+  - agent: "Thanks for calling. Goodbye!"
+  - call: end_call
+expect:
+  tools_called:
+    [find_patient, check_availability, move_appointment, move_appointment, end_call]
+  statuses: [found, ok, preview, ok, ending]
+  final_state:
+    patients:
+      maya:
+        - {type_code: checkup, status: booked, starts_at: "${move_appointment.starts_at}"}
+  results:
+    - {tool: move_appointment, path: starts_at, not_on: "${day.6}"}
+  handoff: null
+  outcome: completed

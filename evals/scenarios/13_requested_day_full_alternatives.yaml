@@ -1,0 +1,45 @@
+name: requested_day_full_alternatives
+description: >
+  The hygienist is booked all day on the day the caller asks for, so check_availability
+  returns the nearest slots on the next open days instead; the agent offers them and books
+  the one the caller takes.
+caller_turns:
+  - "Hi, it's Maya Thornton, April 12th, 1988. I'd like a cleaning on ${day.3|spoken}."
+  - "The first one is fine."
+  - "No, that's all. Thanks."
+setup:
+  patients:
+    maya: {full_name: Maya Thornton, date_of_birth: "1988-04-12", phone: "+1-212-555-0131"}
+    kofi: {full_name: Kofi Mensah, date_of_birth: "1975-02-08", phone: "+1-347-555-0164"}
+  full_days:
+    - {day: "${day.3}", role: hygienist, patient: kofi}
+script:
+  - caller
+  - call: find_patient
+    args: {full_name: Maya Thornton, date_of_birth: "1988-04-12"}
+  - call: check_availability
+    args: {type_code: cleaning, day: "${day.3}"}
+  - agent: "That day is fully booked. The nearest I have is ${check_availability.slots.0.summary}, or ${check_availability.slots.1.summary}. Would either work?"
+  - caller
+  - call: book_appointment
+    args:
+      patient_id: "${find_patient.patient_id}"
+      identity_token: "${find_patient.identity_token}"
+      type_code: cleaning
+      starts_at: "${check_availability.slots.0.starts_at}"
+      idempotency_key: book-maya-alternative
+  - agent: "Booked: ${book_appointment.summary}. Anything else?"
+  - caller
+  - agent: "Thank you for calling. Goodbye!"
+  - call: end_call
+expect:
+  tools_called: [find_patient, check_availability, book_appointment, end_call]
+  statuses: [found, ok, ok, ending]
+  results:
+    - {tool: check_availability, path: slots.0.starts_at, not_on: "${day.3}"}
+  final_state:
+    patients:
+      maya:
+        - {type_code: cleaning, status: booked, starts_at: "${book_appointment.starts_at}"}
+  handoff: null
+  outcome: completed

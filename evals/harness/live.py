@@ -1,0 +1,322 @@
+"""The live run: each scenario's caller turns through a real Azure Voice Live session.
+
+Caller turns go in as text, not speech: each is a user message with `input_text` content
+(`conversation.item.create`), followed by `response.create`, as the Voice Live API
+reference describes (version 2026-04-10, "conversation.item.create" and "response.create":
+https://learn.microsoft.com/azure/ai-services/speech-service/voice-live-api-reference-2026-04-10).
+Text needs no speech synthesis and keeps the caller's words exact; what it skips is speech
+recognition and turn detection on the caller's side, so latency here runs from the caller's
+text being sent to the agent's first audio. The model, its instructions, its tools, the call
+orchestrator and the clinic tools are the real ones, and each call is judged by the same
+checks as the offline run (only the offline-only audio checks are left out).
+
+A turn waits until the agent has answered the previous one and gone quiet; a turn spoken
+over the agent (`caller_interrupts`) goes as soon as the agent is speaking, cancelling its
+response. A scenario whose script needs something a live session cannot be made to do (a
+service error) is skipped, with the reason in the results.
+"""
+
+import time
+from collections import deque
+from collections.abc import AsyncIterator, Sequence
+from dataclasses import dataclass, field
+from datetime import date
+from decimal import Decimal
+from pathlib import Path
+from typing import Any
+
+import anyio
+from sqlalchemy import Engine
+
+from harness.checks import Observation, ObservedCall, check
+from harness.database import prepare
+from harness.scenario import ErrorStep, Refs, Scenario, ScenarioError
+from receptionist.call import CallOrchestrator, HandoffOutcome, HandoffSummary, clinic_tools
+from receptionist.call import percentile as nearest_rank
+from receptionist.config import Settings
+from receptionist.voice_session import (
+    AgentTranscript,
+    AudioOut,
+    AzureVoiceLiveSession,
+    Connector,
+    FunctionCall,
+    SpeechStarted,
+    UserTranscript,
+    VoiceEvent,
+    VoiceLiveUnavailable,
+    response_cancel_event,
+    response_create_event,
+)
+
+QUIET_SECONDS = 1.5  # the agent has answered once it has been quiet this long
+TURN_TIMEOUT_SECONDS = 30.0
+END_TIMEOUT_SECONDS = 30.0  # after the last turn, for the agent to end the call
+POLL_SECONDS = 0.1
+NOTE_LIMIT = 160
+
+
+@dataclass(frozen=True)
+class LiveTurn:
+    text: str
+    barge_in: bool = False
+
+
+@dataclass(frozen=True)
+class LivePlan:
+    """What the live run sends, or why it cannot run the scenario."""
+
+    turns: list[LiveTurn]
+    skip: str | None = None
+
+
+@dataclass
+class LiveRow:
+    """One scenario's live result."""
+
+    name: str
+    passed: bool
+    failures: list[str] = field(default_factory=list)
+    latencies_ms: list[int] = field(default_factory=list)
+    cost_usd: Decimal | None = None
+    skipped: str | None = None
+
+
+def user_text_event(text: str) -> dict[str, Any]:
+    """A caller turn as a user message with text content."""
+    return {
+        "type": "conversation.item.create",
+        "item": {
+            "type": "message",
+            "role": "user",
+            "content": [{"type": "input_text", "text": text}],
+        },
+    }
+
+
+def live_plan(scenario: Scenario, refs: Refs) -> LivePlan:
+    """The caller turns to send, in order (references resolved), or why to skip."""
+    if scenario.live.skip:
+        return LivePlan([], skip=scenario.live.skip)
+    if any(isinstance(step, ErrorStep) for step in scenario.script):
+        return LivePlan(
+            [], skip="The script needs a service error, which a live session cannot make."
+        )
+    turns = deque(scenario.caller_turns)
+    plan = []
+    for step in scenario.script:
+        if step in ("caller", "caller_interrupts"):
+            text = str(refs.resolve(turns.popleft()))
+            plan.append(LiveTurn(text, barge_in=step == "caller_interrupts"))
+    return LivePlan(plan)
+
+
+# --- Results ------------------------------------------------------------------------------
+
+
+def results_path(directory: Path, run_date: date) -> Path:
+    return directory / f"{run_date.isoformat()}.md"
+
+
+def overall_latency(rows: Sequence[LiveRow], pct: float) -> int | None:
+    """The nearest-rank percentile of every turn's latency across the scenarios run."""
+    return nearest_rank([ms for row in rows if row.skipped is None for ms in row.latencies_ms], pct)
+
+
+def render_results(run_date: date, model: str, rows: Sequence[LiveRow]) -> str:
+    """The results file: a summary, then one table row per scenario."""
+    ran = [row for row in rows if row.skipped is None]
+    passed = sum(1 for row in ran if row.passed)
+    turns = sum(len(row.latencies_ms) for row in ran)
+    costs = [row.cost_usd for row in ran if row.cost_usd is not None]
+    lines = [
+        f"# Live scenario results, {run_date.isoformat()}",
+        "",
+        f"Model: {_cell(model)}. Each scenario ran once through Azure Voice Live, caller turns "
+        "sent as text, and was judged by the same checks as the offline run "
+        "(`uv run python evals/run.py --live`).",
+        "",
+        f"- Passed: {passed} of {len(ran)} scenarios run"
+        + (f" ({len(rows) - len(ran)} skipped)" if len(ran) < len(rows) else ""),
+        f"- Latency (caller text sent to the agent's first audio), over {turns} turns: "
+        f"p50 {_ms(overall_latency(rows, 50))}, p95 {_ms(overall_latency(rows, 95))}",
+        "- Cost: "
+        + (
+            f"${sum(costs, Decimal(0)):.4f} in all"
+            if costs
+            else "not priced (set the VOICE_LIVE_*_USD_PER_1M prices to record it)"
+        ),
+        "",
+        "| Scenario | Result | p50 | p95 | Cost (USD) | Notes |",
+        "| --- | --- | --- | --- | --- | --- |",
+    ]
+    for row in rows:
+        if row.skipped is not None:
+            lines.append(f"| {row.name} | skipped | - | - | - | {_cell(row.skipped)} |")
+            continue
+        cost = f"{row.cost_usd:.4f}" if row.cost_usd is not None else "-"
+        notes = "; ".join(row.failures)
+        lines.append(
+            f"| {row.name} | {'pass' if row.passed else 'fail'} "
+            f"| {_ms(nearest_rank(row.latencies_ms, 50))} "
+            f"| {_ms(nearest_rank(row.latencies_ms, 95))} | {cost} | {_cell(notes)} |"
+        )
+    return "\n".join(lines) + "\n"
+
+
+def _ms(value: int | None) -> str:
+    return "-" if value is None else f"{value} ms"
+
+
+def _cell(text: str) -> str:
+    """Text safe in one table cell, cut to `NOTE_LIMIT` characters."""
+    flat = " ".join(text.replace("|", "\\|").split())
+    return flat if len(flat) <= NOTE_LIMIT else flat[: NOTE_LIMIT - 1] + "…"
+
+
+# --- The session --------------------------------------------------------------------------
+
+
+class LiveTextSession(AzureVoiceLiveSession):
+    """A Voice Live session that also takes the caller's turns as text, and notes what the
+    call did for the checks: function calls and results, lines said and turn latencies."""
+
+    def __init__(self, settings: Settings, refs: Refs, *, connect: Connector | None = None) -> None:
+        super().__init__(settings, connect=connect)
+        self.refs = refs
+        self.calls: list[ObservedCall] = []
+        self.said: list[str] = []
+        self.latencies_ms: list[int] = []
+        self._injected: deque[VoiceEvent] = deque()
+        self._sent_at: float | None = None
+        self._replied = False
+        self._speaking = False
+        self._last_event_at = time.monotonic()
+
+    async def send_text(self, text: str, *, barge_in: bool = False) -> None:
+        """Send a caller turn and ask for a response, cutting off a running one first."""
+        if barge_in:
+            self._injected.append(SpeechStarted())  # the call drops the agent's queued audio
+        self._injected.append(UserTranscript(text, final=True))
+        if self._responses.active:
+            await self._send(response_cancel_event())
+            self._responses.cancel_sent()
+        await self._send(user_text_event(text))
+        await self._start_response(response_create_event())
+        self._sent_at = time.monotonic()
+        self._replied = self._speaking = False
+
+    async def events(self) -> AsyncIterator[VoiceEvent]:
+        async for event in super().events():
+            while self._injected:
+                yield self._injected.popleft()
+            self._note(event)
+            yield event
+
+    async def send_function_result(
+        self, call_id: str, output: dict[str, Any], *, respond: bool = True
+    ) -> None:
+        await super().send_function_result(call_id, output, respond=respond)
+        for call in self.calls:
+            if call.call_id == call_id and call.result is None:
+                call.result = output
+                self.refs.results.append((call.name, output))
+
+    async def say(self, text: str) -> None:
+        self.said.append(text)
+        await super().say(text)
+
+    async def agent_answered(self) -> None:
+        """Wait until the agent has answered the last turn and been quiet for a while."""
+        with anyio.move_on_after(TURN_TIMEOUT_SECONDS):
+            while not (self._replied and time.monotonic() - self._last_event_at > QUIET_SECONDS):
+                await anyio.sleep(POLL_SECONDS)
+
+    async def agent_speaking(self) -> None:
+        with anyio.move_on_after(TURN_TIMEOUT_SECONDS):
+            while not self._speaking:
+                await anyio.sleep(POLL_SECONDS)
+
+    def _note(self, event: VoiceEvent) -> None:
+        self._last_event_at = time.monotonic()
+        match event:
+            case AudioOut():
+                if self._sent_at is not None:
+                    self.latencies_ms.append(round((time.monotonic() - self._sent_at) * 1000))
+                    self._sent_at = None
+                self._speaking = True
+            case AgentTranscript():
+                self._replied = True
+            case FunctionCall(call_id=call_id, name=name, arguments=arguments):
+                self.calls.append(ObservedCall(call_id, name, arguments))
+            case _:
+                pass
+
+
+async def run_live(scenario: Scenario, engine: Engine, settings: Settings) -> LiveRow:
+    """Play one scenario through Voice Live and check it."""
+    refs = Refs()
+    plan = live_plan(scenario, refs)
+    if plan.skip is not None:
+        return LiveRow(scenario.name, passed=True, skipped=plan.skip)
+    try:
+        call_id = prepare(engine, scenario.setup, refs)
+    except ScenarioError as exc:
+        return LiveRow(scenario.name, passed=False, failures=[f"setup: {exc}"])
+    settings = settings.model_copy(update=scenario.settings.model_dump(exclude_none=True))
+    session = LiveTextSession(settings, refs)
+    try:
+        await session.open()
+    except VoiceLiveUnavailable:
+        return LiveRow(scenario.name, passed=False, failures=["Voice Live could not be reached"])
+    orchestrator = CallOrchestrator(
+        session, settings, call_id=call_id, channel="browser", tools=clinic_tools(engine, settings)
+    )
+    hang_up = anyio.Event()
+    finished = anyio.Event()
+    records = []
+
+    async def caller_line() -> AsyncIterator[bytes]:
+        await hang_up.wait()  # turns go as text; the line only tells when the caller left
+        return
+        yield b""  # makes this an async generator
+
+    async def speaker(pcm16: bytes) -> None:
+        pass
+
+    async def front_desk(summary: HandoffSummary) -> HandoffOutcome:
+        return scenario.front_desk
+
+    async def call() -> None:
+        records.append(await orchestrator.run(caller_line(), speaker, front_desk))
+        finished.set()
+
+    async def converse() -> None:
+        for index, turn in enumerate(plan.turns):
+            if turn.barge_in:
+                await session.agent_speaking()
+            elif index > 0:  # the agent speaks first only when spoken to
+                await session.agent_answered()
+            if finished.is_set():
+                break
+            await session.send_text(turn.text, barge_in=turn.barge_in)
+        end_wait = END_TIMEOUT_SECONDS if plan.turns else settings.max_call_seconds + 10.0
+        with anyio.move_on_after(end_wait):
+            await finished.wait()
+        hang_up.set()
+
+    with anyio.fail_after(settings.max_call_seconds + END_TIMEOUT_SECONDS + 30.0):
+        async with anyio.create_task_group() as task_group:
+            task_group.start_soon(call)
+            task_group.start_soon(converse)
+    record = records[0]
+    observation = Observation(
+        call_id=call_id, record=record, calls=session.calls, said=session.said, refs=refs
+    )
+    failures = check(scenario, observation, engine)
+    return LiveRow(
+        scenario.name,
+        passed=not failures,
+        failures=failures,
+        latencies_ms=session.latencies_ms,
+        cost_usd=record.cost_usd,
+    )

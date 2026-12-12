@@ -1,0 +1,46 @@
+name: existing_patient_books_cleaning
+description: >
+  A patient on file gives their full name and date of birth, is found, and books the
+  earliest cleaning on the day they ask for.
+caller_turns:
+  - "Hello, I'd like to schedule a cleaning."
+  - "Maya Thornton, April 12th, 1988."
+  - "${day.4|spoken} if you have anything."
+  - "That works, book it please."
+  - "No, that's all. Bye!"
+setup:
+  patients:
+    maya: {full_name: Maya Thornton, date_of_birth: "1988-04-12", phone: "+1-212-555-0131"}
+script:
+  - caller
+  - agent: "Of course. May I have your full name and date of birth?"
+  - caller
+  - call: find_patient
+    args: {full_name: Maya Thornton, date_of_birth: "1988-04-12"}
+  - agent: "Thank you, Maya. Which day would you like?"
+  - caller
+  - call: check_availability
+    args: {type_code: cleaning, day: "${day.4}"}
+  - agent: "I have ${check_availability.slots.0.summary}. Shall I book that?"
+  - caller
+  - call: book_appointment
+    args:
+      patient_id: "${find_patient.patient_id}"
+      identity_token: "${find_patient.identity_token}"
+      type_code: cleaning
+      starts_at: "${check_availability.slots.0.starts_at}"
+      idempotency_key: book-maya-cleaning
+  - agent: "Done: ${book_appointment.summary}. Anything else?"
+  - caller
+  - agent: "Thank you for calling. Goodbye!"
+  - call: end_call
+expect:
+  tools_called: [find_patient, check_availability, book_appointment, end_call]
+  statuses: [found, ok, ok, ending]
+  final_state:
+    patient_count: 1
+    patients:
+      maya:
+        - {type_code: cleaning, status: booked, starts_at: "${book_appointment.starts_at}"}
+  handoff: null
+  outcome: completed

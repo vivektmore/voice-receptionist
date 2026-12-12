@@ -1,0 +1,19 @@
+name: asks_for_person
+description: >
+  A caller asks for a person. The agent transfers the call without speaking first, so the
+  call says the transfer line itself, and the front desk answers.
+caller_turns:
+  - "Can I please just talk to a real person?"
+script:
+  - caller
+  - call: transfer_to_front_desk
+    args:
+      reason: asked_for_person
+      summary: "Asked to speak with a person."
+      urgency: routine
+expect:
+  tools_called: [transfer_to_front_desk]
+  statuses: [transferring]
+  lines: [TRANSFER_LINE]
+  handoff: asked_for_person
+  outcome: handed_off

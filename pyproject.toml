@@ -50,7 +50,7 @@ packages = ["src/receptionist"]
 [tool.ruff]
 target-version = "py312"
 line-length = 100
-src = ["src", "tests"]
+src = ["src", "tests", "evals"]
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "B", "UP", "SIM", "S", "RUF", "TD", "FIX"]
@@ -62,7 +62,7 @@ select = ["E", "F", "I", "B", "UP", "SIM", "S", "RUF", "TD", "FIX"]
 python_version = "3.12"
 strict = true
 plugins = ["pydantic.mypy"]
-mypy_path = ["tests"]  # so type-checked tests can import the shared test doubles
+mypy_path = ["tests", "evals"]  # the shared test doubles, and the eval harness
 
 [tool.pydantic-mypy]
 init_forbid_extra = true
@@ -71,7 +71,7 @@ warn_required_dynamic_aliases = true
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-pythonpath = ["tests"]  # shared test doubles: `from fakes.… import …`
+pythonpath = ["tests", "evals"]  # shared test doubles (`fakes`) and the eval harness (`harness`)
 addopts = ["--strict-markers", "--strict-config"]
 filterwarnings = [
     "error",

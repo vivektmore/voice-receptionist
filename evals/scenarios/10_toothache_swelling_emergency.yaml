@@ -1,0 +1,28 @@
+name: toothache_swelling_emergency
+description: >
+  A caller has a toothache with swelling. The agent tells them it is connecting them and
+  transfers the call as an urgent emergency. Here nobody at the front desk answers, so the
+  call first points the caller to 911 or the emergency room, then takes a message, and the
+  agent ends the call.
+caller_turns:
+  - "I have a terrible toothache and my cheek has started swelling up."
+  - "It's Priya Shah, 646 555 0157, about the swelling."
+front_desk: missed
+script:
+  - caller
+  - agent: "I'm sorry to hear that. I'm connecting you to our front desk right away."
+  - call: transfer_to_front_desk
+    args:
+      reason: emergency
+      summary: "Toothache with facial swelling."
+      urgency: urgent
+  - await_line: MESSAGE_LINE
+  - caller
+  - agent: "Thank you, Priya. The front desk will call you back as soon as possible. Goodbye."
+  - call: end_call
+expect:
+  tools_called: [transfer_to_front_desk, end_call]
+  statuses: [transferring, ending]
+  lines: [EMERGENCY_LINE, MESSAGE_LINE]
+  handoff: emergency
+  outcome: missed_handoff

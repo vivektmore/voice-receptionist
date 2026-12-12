@@ -1,0 +1,15 @@
+name: caller_silent
+description: >
+  The caller never speaks. The app has no silence timer and Voice Live answers only speech,
+  so the agent does not re-prompt; the call runs to its time-limit handoff (here with
+  MAX_CALL_SECONDS at 60, so at 20 seconds), says the transfer line, and as nobody at the
+  front desk answers and the call is out of time, ends with the polite closing line.
+caller_turns: []
+front_desk: missed
+settings: {max_call_seconds: 60}
+script: []
+expect:
+  tools_called: []
+  lines: [TRANSFER_LINE, CLOSING_LINE]
+  handoff: time_limit
+  outcome: missed_handoff

@@ -1,0 +1,28 @@
+name: unclear_twice_handoff
+description: >
+  The caller cannot be understood. The app has no notion of unclear speech of its own;
+  what it has is the repeated-failure rule: the same tool failing twice forces a handoff.
+  Here the agent passes what it heard, a date of birth that is not a date, to find_patient
+  twice; both calls fail as invalid arguments, so the call says the transfer line and
+  hands off. A live model may instead transfer by itself (cannot_help), which this
+  scenario counts as a different flow.
+caller_turns:
+  - "Hi, um, I need to... the thing, for my, uh..."
+  - "It's Rhea, uh, Thrn... born nineteen eighty... something, the fourth."
+  - "Rhea... the fourth of... eighty..."
+script:
+  - caller
+  - agent: "I'm sorry, I didn't catch that. Could you tell me your full name and date of birth?"
+  - caller
+  - call: find_patient
+    args: {full_name: Rhea Thrn, date_of_birth: "198?-??-04"}
+  - agent: "I'm sorry, I didn't get your date of birth. Could you say it once more?"
+  - caller
+  - call: find_patient
+    args: {full_name: Rhea, date_of_birth: "the fourth"}
+expect:
+  tools_called: [find_patient, find_patient]
+  statuses: ["error:InvalidArguments", "error:InvalidArguments"]
+  lines: [TRANSFER_LINE]
+  handoff: repeated_failure
+  outcome: handed_off

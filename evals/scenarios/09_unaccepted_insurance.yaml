@@ -1,0 +1,21 @@
+name: unaccepted_insurance
+description: >
+  A caller asks about a plan the clinic does not accept. The prompt lists only the accepted
+  plans and tells the agent to say a plan not on the list is not accepted.
+caller_turns:
+  - "Do you take Northgate Dental Choice insurance?"
+  - "Oh, okay. Thanks anyway, bye."
+script:
+  - caller
+  - agent: "I'm sorry, Northgate Dental Choice is not one of the plans we accept."
+  - caller
+  - agent: "Thank you for calling. Goodbye!"
+  - call: end_call
+expect:
+  tools_called: [end_call]
+  statuses: [ending]
+  agent_mentions: ["not"]
+  prompt_mentions: ["Accepted insurance plans (no others)"]
+  prompt_omits: ["Northgate"]
+  handoff: null
+  outcome: completed

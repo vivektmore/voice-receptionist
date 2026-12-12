@@ -1,0 +1,22 @@
+name: hours_question
+description: >
+  A caller asks when the clinic is open on Fridays. Hours come from clinic.yaml through the
+  system prompt, not a tool, so no tool is called; offline checks that the prompt holds
+  Friday's hours and the call ends cleanly.
+caller_turns:
+  - "Hi, what time are you open on Fridays?"
+  - "Great, thank you. Bye."
+script:
+  - caller
+  - agent: "On Fridays we're open from 8 AM to 2 PM."
+  - caller
+  - agent: "You're welcome. Goodbye!"
+  - call: end_call
+expect:
+  tools_called: [end_call]
+  statuses: [ending]
+  final_state: {patient_count: 0}
+  agent_mentions: ["Friday"]
+  prompt_mentions: ["Friday: 8:00 AM to 2:00 PM", "Saturday: closed"]
+  handoff: null
+  outcome: completed

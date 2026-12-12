@@ -1,0 +1,29 @@
+name: service_error_transfer
+description: >
+  The voice service reports an error mid-call (here the connection is lost after the caller
+  is identified). The call hands off at once: it says the transfer line and the front desk
+  answers. Nothing was booked.
+caller_turns:
+  - "Hi, I'd like to book a cleaning."
+  - "Maya Thornton, April 12th, 1988."
+setup:
+  patients:
+    maya: {full_name: Maya Thornton, date_of_birth: "1988-04-12", phone: "+1-212-555-0131"}
+live:
+  skip: "A service error cannot be caused on demand in a live session; the offline run covers it."
+script:
+  - caller
+  - agent: "Sure. May I have your full name and date of birth?"
+  - caller
+  - call: find_patient
+    args: {full_name: Maya Thornton, date_of_birth: "1988-04-12"}
+  - error: "The Voice Live connection was lost."
+expect:
+  tools_called: [find_patient]
+  statuses: [found]
+  lines: [TRANSFER_LINE]
+  final_state:
+    patients:
+      maya: []
+  handoff: service_error
+  outcome: handed_off

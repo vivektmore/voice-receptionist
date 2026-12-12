@@ -1,0 +1,20 @@
+name: accepted_insurance
+description: >
+  A caller asks whether the clinic takes their plan, which is on the accepted list in
+  clinic.yaml. No tool is called; the answer comes from the system prompt.
+caller_turns:
+  - "Do you accept the Swanvik Dental PPO plan?"
+  - "Perfect, that's all I needed. Bye!"
+script:
+  - caller
+  - agent: "Yes, we accept the Swanvik Dental PPO plan."
+  - caller
+  - agent: "Glad to help. Goodbye!"
+  - call: end_call
+expect:
+  tools_called: [end_call]
+  statuses: [ending]
+  agent_mentions: ["PPO"]
+  prompt_mentions: ["- Swanvik Dental PPO"]
+  handoff: null
+  outcome: completed

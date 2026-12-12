@@ -1,0 +1,48 @@
+name: date_beyond_8_weeks
+description: >
+  The caller asks for a date ten weeks ahead. Appointments are bookable at most eight weeks
+  ahead, so check_availability returns no slots for it; the agent says so and books a
+  nearer date the caller picks instead.
+caller_turns:
+  - "Hi, Maya Thornton, April 12th, 1988. Can I book a checkup for ${date.+70|spoken}?"
+  - "Oh, then ${day.5|spoken}, please."
+  - "Yes, that's fine."
+  - "No, thanks. Goodbye."
+setup:
+  patients:
+    maya: {full_name: Maya Thornton, date_of_birth: "1988-04-12", phone: "+1-212-555-0131"}
+script:
+  - caller
+  - call: find_patient
+    args: {full_name: Maya Thornton, date_of_birth: "1988-04-12"}
+  - call: check_availability
+    args: {type_code: checkup, day: "${date.+70}"}
+  - agent: "I'm sorry, we can only book up to eight weeks ahead. Would an earlier date work?"
+  - caller
+  - call: check_availability
+    args: {type_code: checkup, day: "${day.5}"}
+  - agent: "I have ${check_availability.slots.0.summary}. Shall I book it?"
+  - caller
+  - call: book_appointment
+    args:
+      patient_id: "${find_patient.patient_id}"
+      identity_token: "${find_patient.identity_token}"
+      type_code: checkup
+      starts_at: "${check_availability.slots.0.starts_at}"
+      idempotency_key: book-maya-checkup
+  - agent: "Booked: ${book_appointment.summary}. Anything else?"
+  - caller
+  - agent: "Thank you for calling. Goodbye!"
+  - call: end_call
+expect:
+  tools_called:
+    [find_patient, check_availability, check_availability, book_appointment, end_call]
+  statuses: [found, ok, ok, ok, ending]
+  results:
+    - {tool: check_availability, nth: 0, path: slots, empty: true}
+  final_state:
+    patients:
+      maya:
+        - {type_code: checkup, status: booked, starts_at: "${book_appointment.starts_at}"}
+  handoff: null
+  outcome: completed
