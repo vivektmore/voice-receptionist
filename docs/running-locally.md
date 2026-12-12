@@ -124,4 +124,5 @@ being answered.
 
 Calls in progress and live transcripts are kept in the app's memory, so a call's
 callbacks and media connection must reach the same process that answered it. Run a single
-instance; when deployed, set the container app's maximum replicas to 1.
+instance; when deployed, the container app's maximum replicas is 1 (`infra/main.tf`; see
+[deploying.md](deploying.md)).

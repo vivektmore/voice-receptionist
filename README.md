@@ -1,0 +1,143 @@
+# voice-receptionist
+
+An AI phone receptionist for a dental clinic: it answers calls, books, moves and cancels
+appointments, answers hours and insurance questions, and hands the caller to a person with
+a written summary when it should not carry on alone. Built on Azure.
+
+## What it does
+
+- **Books, moves and cancels appointments in one spoken conversation.** It checks the
+  caller's full name and date of birth first, reads a move or cancellation back, and acts
+  only on a spoken yes.
+- **Answers only from the clinic's own facts.** Opening hours, accepted insurance plans and
+  closures come from the clinic's configuration, never from the model's general knowledge.
+- **Hands over to the front desk with a summary** for a dental emergency, a request for a
+  person, a task that keeps failing, a service error, or a call near its 5-minute cap. If
+  nobody answers, it takes a message and the front desk sees the missed call with its
+  summary.
+- **Lets the caller interrupt** mid-sentence: it stops talking and listens.
+- **Records every call** with its transcript and response latency (and its cost, when
+  prices are set), on a calls page behind the owner's access key.
+
+Calls come in from a browser. The phone path (a clinic number that only allowed callers can
+reach) is built and tested against simulated call events.
+
+## Architecture
+
+```mermaid
+flowchart LR
+    caller["Caller<br/>(browser, or phone)"] --> acs["Azure Communication Services<br/>Call Automation"]
+    acs -- "incoming call and recording events<br/>(Event Grid)" --> app
+    acs <-- "call audio, PCM 24 kHz<br/>(WebSocket)" --> app["FastAPI app<br/>(Azure Container Apps)"]
+    app <-- "audio, transcripts, tool calls" --> vl["Azure AI Voice Live<br/>(speech, model, voice)"]
+    app --> tools["Clinic tools<br/>(also an MCP server)"] --> db[("Postgres")]
+    app -- "Add Participant + summary" --> desk["Front desk page"]
+    app -- "managed identity" --> blob[("Blob Storage<br/>recordings")]
+```
+
+Call Automation answers each call and streams its audio to the app, which bridges it to a
+Voice Live session that does speech recognition, the model, the voice and turn detection.
+The model's tool calls run the clinic tools (identity check, availability, booking with
+preview and confirmation) against Postgres, and every tool call leaves an audit row. A
+handoff rings the front desk page into the call; recordings are copied to Blob Storage.
+
+## Quick start
+
+```sh
+git clone https://github.com/vivektmore/voice-receptionist.git && cd voice-receptionist
+uv sync --locked
+uv run pytest
+```
+
+The tests need no Azure account (integration tests use Docker for a throwaway Postgres; skip
+them with `-m "not integration"`). To place a real call, see
+[docs/running-locally.md](docs/running-locally.md); to deploy, [docs/deploying.md](docs/deploying.md).
+
+## What breaks and how it's handled
+
+| Failure | What happens |
+|---|---|
+| The voice service fails mid-call | The agent says the transfer line and hands the call to the front desk. |
+| The voice service can't be reached when the call starts | The call is ended and recorded as an error, "voice service unavailable". |
+| The same tool fails twice in a call | The call is handed to the front desk. A taken slot, a rule that forbids a change, or no matching patient is passed on to the caller instead and doesn't count. |
+| The call nears its 5-minute cap | A handoff starts early enough to fit the front desk's ring; the call is cut at the cap in any case. |
+| Nobody answers at the front desk within 20 seconds | The agent takes a message (name, callback number, reason), telling an urgent caller about 911 first; the handoff is listed as missed with its summary. |
+| The caller hangs up while the front desk rings | The handoff is stored as missed with its summary. |
+| The caller says no, or is unsure, at a read-back | Nothing changes: a move or cancellation needs the confirm token from the read-back and a second call. |
+| A move or cancellation less than 24 hours ahead | Refused by the booking rules; the agent tells the caller. |
+| The call's audio connection never opens | The app hangs up after 15 seconds and records the call as "never connected". |
+| A phone call from a number not on the allow list | Rejected without being answered. |
+| A forged incoming-call event, callback or media connection | Refused: each needs a secret for its purpose and call, and callbacks and media must carry Call Automation's signed token for this resource. |
+| A tool hits an unexpected error | The agent gets a generic message and the error is audited; logs never hold what the caller said. |
+| A recording event is delivered twice | The stored recording is kept; nothing is copied or overwritten again. |
+| Copying a recording fails or times out | The call is marked "not stored"; the call itself is unaffected, and a stored recording is never undone. |
+
+## Numbers
+
+Measured on 2026-12-12 with `uv run pytest --cov`:
+
+| Measure | Value |
+|---|---|
+| Tests | 601 passed |
+| Line and branch coverage | 99.66% (gate: 80%) |
+
+Response latency (p50/p95), cost per call and scripted-conversation scores come from the
+first live run against Azure and will be added here with their date.
+
+## Tech stack
+
+[![CI](https://github.com/vivektmore/voice-receptionist/actions/workflows/ci.yml/badge.svg)](https://github.com/vivektmore/voice-receptionist/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+[![Python 3.12](https://img.shields.io/badge/python-3.12-blue.svg)](.python-version)
+
+- **Voice:** Azure AI Voice Live (`gpt-realtime-mini`, an Azure neural voice), Azure
+  Communication Services Call Automation and the ACS Calling SDK for the browser pages
+- **App:** Python 3.12, FastAPI, SQLAlchemy and Alembic, Postgres 16, the MCP Python SDK
+- **Quality:** uv, ruff, mypy (strict), pytest with Testcontainers, gitleaks, pre-commit
+- **Delivery:** Docker, GitHub Actions, GHCR, Terraform, Azure Container Apps, Blob Storage
+
+## Project structure
+
+```text
+src/receptionist/   the app: calls, voice session, tools, front desk, calls page
+  prompts/          the agent's system prompt
+  web/              the call, front desk and calls pages
+migrations/         Alembic migrations
+scripts/            synthetic data seeding
+tests/              unit and integration tests, and fakes for every Azure service
+infra/              Terraform for Azure
+docs/               running locally, deploying, and the decision records
+```
+
+## Design decisions
+
+- [0001. Azure Voice Live and Communication Services](docs/adr/0001-azure-voice-live-and-acs.md):
+  one Azure stack for telephony, speech and model, and what ACS's announced retirement means.
+- [0002. Voice Live model, voice and client](docs/adr/0002-model-and-voice-tier.md): the
+  lowest-cost model that handles the tool flows, and how cost per call is computed.
+- [0003. Clinic tools as an MCP server](docs/adr/0003-tools-as-mcp-server.md): one tool
+  table for MCP and Voice Live, called in process during a call.
+- [0004. Front desk handoff](docs/adr/0004-front-desk-handoff.md): Add Participant rather
+  than transfer, so a missed ring falls back to taking a message.
+- [0005. Recordings in Blob Storage](docs/adr/0005-recordings-in-blob.md): copied from Call
+  Automation with the app's managed identity; no storage keys anywhere.
+
+## Possible next steps
+
+Left out on purpose, to keep the scope to one clinic's receptionist:
+
+- Appointment reminders, outbound calls, payments and insurance claims.
+- Languages other than English.
+- Integration with a real practice-management system; Postgres is the system of record.
+- More than one app replica: calls in progress live in one process's memory, so scaling
+  out needs shared call state first.
+- A managed database (Azure Database for PostgreSQL) instead of Postgres in a container, once
+  the load or the data justifies its cost.
+- Moving the telephony layer to a Teams-aligned path before ACS's standalone support ends in
+  September 2028 (see ADR 0001).
+
+---
+
+Swanvik Dental Studio is a fictional dental clinic used as the reference business; all data is synthetic.
+
+**Hire me / Contact:** LinkedIn https://www.linkedin.com/in/vivektmore/ and vivektmore@gmail.com
