@@ -145,3 +145,16 @@ async def test_orchestrator_runs_clinic_tools_with_its_call_id(
     ]
     assert record.outcome == "completed"
     assert handoffs == []
+
+
+def test_the_dispatch_runs_a_tool_at_the_time_it_is_given(
+    engine: Engine, settings: Settings, jane_id: int
+) -> None:
+    then = datetime(2030, 1, 7, 14, 0, tzinfo=UTC)  # a Monday, 9 AM clinic time
+    arguments = {"type_code": "checkup", "day": "2030-01-08"}
+
+    today = invoke_tool(engine, settings, None, "check_availability", arguments)
+    at_then = invoke_tool(engine, settings, None, "check_availability", arguments, now=then)
+
+    assert today.payload["slots"] == []  # years beyond the booking horizon from today
+    assert at_then.payload["slots"][0]["starts_at"].startswith("2030-01-08T")

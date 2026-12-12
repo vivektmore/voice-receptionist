@@ -24,9 +24,9 @@ import importlib.metadata
 import json
 import logging
 import traceback
-from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Any, Literal, TypedDict
+from datetime import datetime
+from typing import Any, Literal, Protocol, TypedDict
 
 import anyio
 from mcp.server import Server
@@ -87,6 +87,21 @@ _RETRY_KEY = (
 type ToolResult = BaseModel | list[SlotOut]
 
 
+class ToolRun(Protocol):
+    """A clinic tool's function: `tools.check_availability` and the others."""
+
+    def __call__(
+        self,
+        session: Session,
+        settings: Settings,
+        call_id: int | None,
+        req: Any,
+        /,
+        *,
+        now: datetime | None = None,
+    ) -> ToolResult: ...
+
+
 @dataclass(frozen=True)
 class ClinicTool:
     """One clinic tool: its name and description for the model, and how to run it."""
@@ -94,7 +109,7 @@ class ClinicTool:
     name: str
     description: str
     request: type[BaseModel]
-    run: Callable[[Session, Settings, int | None, Any], ToolResult]
+    run: ToolRun
 
     @property
     def parameters(self) -> dict[str, Any]:
@@ -234,8 +249,11 @@ def invoke_tool(
     call_id: int | None,
     name: str,
     arguments: dict[str, Any],
+    *,
+    now: datetime | None = None,
 ) -> ToolReply:
-    """Validate the arguments and run the tool as one unit of work; never raises."""
+    """Validate the arguments and run the tool as one unit of work; never raises. `now` is
+    the time the tool runs at (the current time if None), for runs on a fake clock."""
     tool = _BY_NAME.get(name)
 
     def call(session: Session) -> dict[str, Any]:
@@ -252,7 +270,7 @@ def invoke_tool(
                 f"Invalid arguments for {name}: {describe_invalid_arguments(exc)}"
             ) from None
         # The reply is built inside the unit of work too, so a failure there rolls it back.
-        return _dump(tool.run(session, settings, call_id, request))
+        return _dump(tool.run(session, settings, call_id, request, now=now))
 
     try:
         return ToolReply(tools.run_tool(engine, call))
