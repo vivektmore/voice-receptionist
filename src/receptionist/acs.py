@@ -63,8 +63,9 @@ ALGORITHMS = ["RS256"]
 # --- Caller identities --------------------------------------------------------------------
 
 VOIP_TOKEN_LIFETIME = timedelta(hours=1)  # the shortest ACS allows
+# Server call ids are base64 text and may hold "/", so the id runs up to `/recordingId/`.
 RECORDING_FILE_STATUS_SUBJECT = re.compile(
-    r"/recording/call/[^/]+/serverCallId/(?P<server_call_id>[^/]+)/recordingId/(?P<recording_id>[^/]+)"
+    r"/recording/call/[^/]+/serverCallId/(?P<server_call_id>.+)/recordingId/(?P<recording_id>[^/]+)"
 )
 
 
@@ -238,20 +239,37 @@ class AcsTokenVerifier:
                 audience=self._audience,
                 options={"require": ["exp", "iss", "aud"]},
             )
+        except jwt.InvalidAudienceError:
+            # The signature checked out (it is checked first), so the audience Call Automation
+            # uses is shown: it is no secret, and it is the value ACS_RESOURCE_ID needs.
+            logger.warning(
+                "Refused a Call Automation token: received audience %r, but ACS_RESOURCE_ID is %r",
+                _audience_of(token),
+                self._audience,
+            )
+            return False
         except jwt.PyJWTError as exc:
             logger.warning("Refused a Call Automation token: %s", type(exc).__name__)
             return False
         return True
 
 
+def _audience_of(token: str) -> object:
+    claims = jwt.decode(token, options={"verify_signature": False})
+    return claims.get("aud")
+
+
 # --- Media WebSocket messages -------------------------------------------------------------
 
 STOP_AUDIO_MESSAGE = json.dumps({"Kind": "StopAudio", "AudioData": None, "StopAudio": {}})
+# One media message carries 20 ms of PCM16 at 24 kHz mono.
+SILENT_FRAME_BYTES = 960
 
 
 def caller_audio(message: str) -> bytes | None:
-    """The PCM16 in an `AudioData` message; None for silence, metadata, DTMF and anything
-    that cannot be read."""
+    """The PCM16 in an `AudioData` message; None for metadata, DTMF and anything that cannot
+    be read. Silence is passed on too, because Voice Live's turn detection ends a turn on the
+    silence after speech: as sent when the frame carries audio, else as 20 ms of zeros."""
     try:
         parsed = json.loads(message)
     except ValueError:
@@ -259,15 +277,19 @@ def caller_audio(message: str) -> bytes | None:
     if not isinstance(parsed, dict) or parsed.get("kind") != "AudioData":
         return None
     audio = parsed.get("audioData")
-    if not isinstance(audio, dict) or audio.get("silent") is True:
+    if not isinstance(audio, dict):
         return None
+    silent = audio.get("silent") is True
     data = audio.get("data")
-    if not isinstance(data, str):
-        return None
-    try:
-        return base64.b64decode(data, validate=True) or None
-    except binascii.Error:
-        return None
+    pcm16 = None
+    if isinstance(data, str):
+        try:
+            pcm16 = base64.b64decode(data, validate=True) or None
+        except binascii.Error:
+            pcm16 = None
+    if pcm16 is None and silent:
+        return bytes(SILENT_FRAME_BYTES)
+    return pcm16
 
 
 def outbound_audio_message(pcm16: bytes) -> str:

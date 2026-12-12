@@ -2,20 +2,23 @@
 
 import logging
 
+import anyio
 import pytest
 
 from fakes.fake_acs import AGENT_ID, CALLER_ID, FakeCallControl, FakeIdentities
-from fakes.fake_clock import START
+from fakes.fake_clock import START, FakeClock
 from receptionist import tokens
 from receptionist.acs import AcsTokenVerifier, CallbackEvent, IncomingCall, Party, RecordingReady
 from receptionist.call import CallRecord, HandoffSummary, TokenUsage, TranscriptTurn
 from receptionist.calling import (
+    BRIDGE_TIMEOUT_SECONDS,
     ActiveCall,
     Admission,
     CallContext,
     Calling,
     CallingHooks,
     CallRegistry,
+    _close_quietly,
     admit,
     log_call_event,
     log_finished_call,
@@ -168,7 +171,9 @@ async def test_the_default_hooks_log_and_miss_the_handoff(
     caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch, settings: Settings
 ) -> None:
     caplog.set_level(logging.DEBUG, logger="receptionist.calling")
-    context = CallContext(call_id=5, channel="phone", call_connection_id="c", server_call_id="s")
+    context = CallContext(
+        call_id=5, channel="phone", call_connection_id="c", server_call_id="s", recording="failed"
+    )
     summary = HandoffSummary(reason="asked_for_person", urgency="routine")
     record = CallRecord(
         call_id=5,
@@ -194,12 +199,14 @@ async def test_the_default_hooks_log_and_miss_the_handoff(
     )
 
     assert await no_front_desk(context)(summary) == "missed"
-    await log_finished_call(record)
+    await log_finished_call(record, context)
     await log_recording(recording)
     await log_call_event(context, CallbackEvent("CallConnected", "c", "s", {}))
 
     assert "Call 5: no front desk to ring" in caplog.text
-    assert "Call 5 finished (phone): outcome=completed duration_s=12.0" in caplog.text
+    assert "Call 5 finished (phone): outcome=completed duration_s=12.0 recording=failed" in (
+        caplog.text
+    )
     assert "Recording r ready for call 5 (1 files)" in caplog.text
     assert "Call 5: CallConnected" in caplog.text
     assert "Jane" not in caplog.text
@@ -246,3 +253,226 @@ async def test_a_call_that_was_never_answered_is_not_hung_up(settings: Settings)
 
     control: FakeCallControl = calling.control  # type: ignore[assignment]
     assert control.hang_ups == []
+
+
+# --- Calls that never bridge, and the hard cap --------------------------------------------
+
+
+class FakeStore:
+    """Numbers calls from 1; `failures` makes the next calls to `start` fail."""
+
+    def __init__(self, failures: int = 0) -> None:
+        self.started = 0
+        self.failures = failures
+
+    async def start(self, channel: str, started_at: object) -> int:
+        if self.failures:
+            self.failures -= 1
+            raise RuntimeError("database down")
+        self.started += 1
+        return self.started
+
+
+def answering_calling(settings: Settings, store: FakeStore | None = None) -> Calling:
+    calling = make_calling(settings.model_copy(update={"acs_resource_id": "resource"}))
+    calling.store = store or FakeStore()  # type: ignore[assignment]
+    calling.clock = FakeClock()
+    return calling
+
+
+BROWSER_CALL = {
+    "to": {"kind": "communicationUser", "rawId": AGENT_ID},
+    "from": {"kind": "communicationUser", "rawId": CALLER_ID},
+    "incomingCallContext": "context-1",
+    "serverCallId": "server-call-1",
+}
+
+
+def hang_ups(calling: Calling) -> list[str]:
+    control: FakeCallControl = calling.control  # type: ignore[assignment]
+    return control.hang_ups
+
+
+@pytest.mark.anyio
+async def test_a_call_whose_media_never_connects_is_hung_up_and_forgotten(
+    settings: Settings,
+) -> None:
+    calling = answering_calling(settings)
+    clock: FakeClock = calling.clock  # type: ignore[assignment]
+
+    with anyio.fail_after(5):
+        async with calling.running():
+            await calling.incoming(BROWSER_CALL)
+            active = calling.calls.get(1)
+            assert active is not None
+            await clock.advance(BRIDGE_TIMEOUT_SECONDS - 1)
+            assert hang_ups(calling) == []
+
+            await clock.advance(1)
+
+            assert hang_ups(calling) == ["connection-1"]
+            assert calling.calls.get(1) is None
+            assert active.disconnected.is_set()
+
+
+@pytest.mark.anyio
+async def test_a_bridged_call_is_hung_up_at_the_cap_counted_from_answering(
+    settings: Settings,
+) -> None:
+    calling = answering_calling(settings)
+    clock: FakeClock = calling.clock  # type: ignore[assignment]
+    cap = calling.settings.max_call_seconds
+
+    with anyio.fail_after(5):
+        async with calling.running():
+            await calling.incoming(BROWSER_CALL)
+            active = calling.calls.get(1)
+            assert active is not None
+            active.bridged = True  # the media socket opened; the bridge owns the call now
+            await clock.advance(BRIDGE_TIMEOUT_SECONDS)
+            await clock.advance(cap - BRIDGE_TIMEOUT_SECONDS - 1)
+            assert hang_ups(calling) == []
+
+            await clock.advance(1)
+
+            assert hang_ups(calling) == ["connection-1"]
+            assert active.disconnected.is_set()  # the bridge winds down and forgets it
+
+
+@pytest.mark.anyio
+async def test_a_call_that_ends_before_its_media_connects_stops_its_watchdog(
+    settings: Settings,
+) -> None:
+    calling = answering_calling(settings)
+    clock: FakeClock = calling.clock  # type: ignore[assignment]
+
+    with anyio.fail_after(5):
+        async with calling.running():
+            await calling.incoming(BROWSER_CALL)
+            await calling.callback(1, CallbackEvent("CallDisconnected", "connection-1", None, {}))
+            assert calling.calls.get(1) is None
+
+            await clock.advance(calling.settings.max_call_seconds)
+
+            assert hang_ups(calling) == []  # the caller already left; nothing to hang up
+
+
+@pytest.mark.anyio
+async def test_failed_media_streaming_ends_the_call(
+    settings: Settings, caplog: pytest.LogCaptureFixture
+) -> None:
+    calling = answering_calling(settings)
+
+    with anyio.fail_after(5):
+        async with calling.running():
+            await calling.incoming(BROWSER_CALL)
+            await calling.callback(
+                1, CallbackEvent("MediaStreamingFailed", "connection-1", None, {})
+            )
+
+            assert hang_ups(calling) == ["connection-1"]
+            assert calling.calls.get(1) is None
+    assert "Call 1: media streaming failed" in caplog.text
+
+
+@pytest.mark.anyio
+async def test_calls_are_answered_only_while_the_service_runs(settings: Settings) -> None:
+    calling = answering_calling(settings)
+
+    with pytest.raises(RuntimeError, match="not running"):
+        await calling.incoming(BROWSER_CALL)
+
+
+@pytest.mark.anyio
+async def test_a_delivery_that_failed_is_handled_when_event_grid_retries(
+    settings: Settings,
+) -> None:
+    calling = answering_calling(settings, FakeStore(failures=1))
+
+    with anyio.fail_after(5):
+        async with calling.running():
+            with pytest.raises(RuntimeError, match="database down"):
+                await calling.incoming(BROWSER_CALL)
+            await calling.incoming(BROWSER_CALL)  # the retry
+            await calling.incoming(BROWSER_CALL)  # a repeat of a handled delivery
+
+    control: FakeCallControl = calling.control  # type: ignore[assignment]
+    assert len(control.answers) == 1
+
+
+@pytest.mark.anyio
+async def test_a_recording_that_cannot_start_marks_the_call_not_recorded(
+    settings: Settings,
+) -> None:
+    calling = answering_calling(settings)
+    calling.settings = calling.settings.model_copy(
+        update={"recording_container_url": "https://storage.example.com/recordings"}
+    )
+
+    async def failing_recording(*args: object, **kwargs: object) -> str:
+        raise RuntimeError("no storage access")
+
+    with anyio.fail_after(5):
+        async with calling.running():
+            await calling.incoming(BROWSER_CALL)
+            active = calling.calls.get(1)
+            assert active is not None
+            assert active.context().recording == "pending"
+            calling.control.start_recording = failing_recording  # type: ignore[method-assign]
+            await calling.callback(1, CallbackEvent("CallConnected", "connection-1", None, {}))
+
+            assert active.context().recording == "failed"
+
+
+@pytest.mark.anyio
+async def test_a_call_without_its_server_call_id_is_not_recorded(settings: Settings) -> None:
+    calling = answering_calling(settings)
+    calling.settings = calling.settings.model_copy(
+        update={"recording_container_url": "https://storage.example.com/recordings"}
+    )
+    active = ActiveCall(
+        call_id=9, channel="phone", caller_id=None, callback_url="", recording="pending"
+    )
+
+    await calling._start_recording(active)
+
+    assert active.recording == "failed"
+
+
+@pytest.mark.anyio
+async def test_other_call_events_go_to_their_hook_and_leave_the_call_up(
+    settings: Settings,
+) -> None:
+    calling = answering_calling(settings)
+    seen: list[tuple[CallContext, CallbackEvent]] = []
+
+    async def on_call_event(context: CallContext, event: CallbackEvent) -> None:
+        seen.append((context, event))
+
+    calling.hooks.on_call_event = on_call_event
+    event = CallbackEvent("CallTransferAccepted", "connection-1", None, {})
+
+    with anyio.fail_after(5):
+        async with calling.running():
+            await calling.incoming(BROWSER_CALL)
+            await calling.callback(1, event)
+
+            assert calling.calls.get(1) is not None
+            assert hang_ups(calling) == []
+    [(context, received)] = seen
+    assert (context.call_id, received) == (1, event)
+
+
+@pytest.mark.anyio
+async def test_a_voice_session_that_fails_to_close_is_logged(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    class Unclosable:
+        async def close(self) -> None:
+            raise OSError("gone")
+
+    caplog.set_level(logging.DEBUG, logger="receptionist.calling")
+
+    await _close_quietly(Unclosable())  # type: ignore[arg-type]
+
+    assert "Closing the voice session failed: OSError" in caplog.text

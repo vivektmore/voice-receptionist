@@ -15,6 +15,7 @@ from pydantic import SecretStr
 
 from fakes.fake_acs import RESOURCE_ID, CallAutomationKeys
 from receptionist.acs import (
+    SILENT_FRAME_BYTES,
     STOP_AUDIO_MESSAGE,
     AcsTokenVerifier,
     AnsweredCall,
@@ -258,6 +259,18 @@ async def test_a_token_for_anything_else_is_refused(
     assert not await verifier.verify(f"Bearer {keys.token(**claims)}")
 
 
+async def test_a_token_for_another_audience_logs_both_audiences(
+    keys: CallAutomationKeys, caplog: pytest.LogCaptureFixture
+) -> None:
+    # Which form of the resource id Call Automation uses is read off a refused token.
+    verifier = AcsTokenVerifier(RESOURCE_ID, keys=keys.find)
+
+    assert not await verifier.verify(f"Bearer {keys.token(audience='received-audience')}")
+
+    assert "received audience 'received-audience'" in caplog.text
+    assert f"ACS_RESOURCE_ID is {RESOURCE_ID!r}" in caplog.text
+
+
 async def test_a_token_signed_by_another_key_is_refused(keys: CallAutomationKeys) -> None:
     verifier = AcsTokenVerifier(RESOURCE_ID, keys=CallAutomationKeys().find)
 
@@ -308,7 +321,6 @@ def test_caller_audio_is_decoded() -> None:
 @pytest.mark.parametrize(
     "message",
     [
-        audio_data(base64.b64encode(PCM).decode(), silent=True),
         json.dumps({"kind": "AudioMetadata", "audioMetadata": {"sampleRate": 24000}}),
         json.dumps({"kind": "DtmfData", "dtmfData": {"data": "3"}}),
         json.dumps({"kind": "AudioData", "audioData": "not an object"}),
@@ -319,7 +331,6 @@ def test_caller_audio_is_decoded() -> None:
         "not json",
     ],
     ids=[
-        "silent",
         "metadata",
         "dtmf",
         "no-audio-object",
@@ -332,6 +343,21 @@ def test_caller_audio_is_decoded() -> None:
 )
 def test_anything_but_caller_audio_is_skipped(message: str) -> None:
     assert caller_audio(message) is None
+
+
+@pytest.mark.parametrize(
+    ("data", "expected"),
+    [
+        (base64.b64encode(PCM).decode(), PCM),
+        (None, bytes(SILENT_FRAME_BYTES)),
+        ("", bytes(SILENT_FRAME_BYTES)),
+    ],
+    ids=["with-data", "no-data", "empty-data"],
+)
+def test_silence_is_passed_on_for_turn_detection(data: Any, expected: bytes) -> None:
+    # Voice Live ends a turn on the silence after speech, so silent frames go through: as
+    # sent when they carry audio, else as a 20 ms frame of zeros.
+    assert caller_audio(audio_data(data, silent=True)) == expected
 
 
 def test_agent_audio_and_stop_audio_use_the_documented_shapes() -> None:
@@ -432,6 +458,21 @@ def test_a_recording_lists_its_files_in_order_and_finds_its_call() -> None:
     ]
     assert recording.metadata_locations == ["https://storage.example.com/a-meta"]
     assert recording.duration_ms == 6620
+
+
+def test_a_server_call_id_with_slashes_is_read_whole() -> None:
+    # Server call ids are base64 text, which may hold "/".
+    server_call_id = "aHR0cHM6Ly9hcGk/c2VydmVy/Y2FsbA=="
+
+    recording = parse_recording_ready(
+        f"/recording/call/c/serverCallId/{server_call_id}/recordingId/recording-1",
+        {"recordingStorageInfo": {"recordingChunks": []}},
+        {server_call_id: 7},
+    )
+
+    assert recording.server_call_id == server_call_id
+    assert recording.recording_id == "recording-1"
+    assert recording.call_id == 7
 
 
 def test_a_recording_of_a_call_this_process_did_not_answer_has_no_call_id() -> None:

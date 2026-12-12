@@ -27,7 +27,7 @@ def create_app(settings: Settings, engine: Engine | None = None) -> FastAPI:
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         try:
-            async with mcp_sessions.run():
+            async with app.state.calling.running(), mcp_sessions.run():
                 yield
         finally:
             await app.state.calling.aclose()

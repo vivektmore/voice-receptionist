@@ -1,5 +1,7 @@
 """The call page's session, assets and live transcript (no database, ACS faked)."""
 
+import base64
+import hashlib
 from collections.abc import AsyncIterator
 from datetime import timedelta
 
@@ -54,6 +56,19 @@ async def test_the_page_and_its_script_carry_no_store_and_no_framing(
     assert page.headers["x-frame-options"] == "DENY"
     assert page.headers["referrer-policy"] == "no-referrer"
     assert script.headers["content-type"].startswith("text/javascript")
+    policy = dict(
+        directive.strip().split(" ", 1)
+        for directive in page.headers["content-security-policy"].split(";")
+    )
+    assert policy["script-src"] == "'self' https://cdn.jsdelivr.net"
+    assert policy["default-src"] == "'self'"
+    assert policy["frame-ancestors"] == "'none'"
+    assert policy["object-src"] == "'none'"
+    assert "'unsafe-inline'" not in page.headers["content-security-policy"]
+    style = page.text.split("<style>", 1)[1].split("</style>", 1)[0]
+    digest = base64.b64encode(hashlib.sha256(style.encode()).digest()).decode()
+    assert policy["style-src"] == f"'self' 'sha256-{digest}'"
+    assert policy["connect-src"].startswith("'self' ")
     assert "communication-calling@1.46.1" in script.text
 
 

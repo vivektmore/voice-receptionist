@@ -12,6 +12,8 @@ MAX_CALL_SECONDS_CAP = 300
 # The time-limit handoff starts the front desk's ring time plus this many seconds before the
 # end of the call: room to say the transfer line first and, if nobody answers, a closing line.
 TIME_LIMIT_SLACK_SECONDS = 15
+# The access key guards the app and the tokens derived from it, so it must be hard to guess.
+MIN_ACCESS_KEY_LENGTH = 32
 
 
 def time_limit_margin(handoff_ring_seconds: int) -> int:
@@ -54,6 +56,16 @@ class Settings(BaseSettings):
 
     recording_container_url: str | None = None
     public_base_url: str
+
+    @field_validator("access_key")
+    @classmethod
+    def _access_key_is_long_enough(cls, value: SecretStr) -> SecretStr:
+        if len(value.get_secret_value().strip()) < MIN_ACCESS_KEY_LENGTH:
+            raise ValueError(
+                f"must be at least {MIN_ACCESS_KEY_LENGTH} characters; generate one with "
+                'python -c "import secrets; print(secrets.token_urlsafe(32))"'
+            )
+        return value
 
     @field_validator("allowed_caller_numbers", mode="before")
     @classmethod

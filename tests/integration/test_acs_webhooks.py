@@ -30,9 +30,10 @@ from fakes.fake_voice_session import FakeVoiceSession
 from receptionist import tokens
 from receptionist.acs import AcsTokenVerifier, RecordingReady
 from receptionist.call import CallRecord, HandoffOutcome, HandoffSummary
-from receptionist.calling import CallContext, Calling
+from receptionist.calling import BRIDGE_TIMEOUT_SECONDS, CallContext, Calling
 from receptionist.config import Settings
 from receptionist.db import Call, session_scope
+from receptionist.media_bridge import HANG_UP_GRACE_SECONDS
 from receptionist.server import create_app
 from receptionist.voice_session import (
     AgentTranscript,
@@ -83,6 +84,7 @@ class Hooks:
 
     def __init__(self) -> None:
         self.finished: list[CallRecord] = []
+        self.finished_contexts: list[CallContext] = []
         self.recordings: list[RecordingReady] = []
         self.handoffs: list[tuple[CallContext, HandoffSummary]] = []
         self.handoff_answer: HandoffOutcome = "missed"
@@ -90,8 +92,9 @@ class Hooks:
         self.script: list[VoiceEvent] = []
         self.hang = False  # the session stays open after its script
 
-    async def on_call_finished(self, record: CallRecord) -> None:
+    async def on_call_finished(self, record: CallRecord, context: CallContext) -> None:
         self.finished.append(record)
+        self.finished_contexts.append(context)
 
     async def on_recording_ready(self, recording: RecordingReady) -> None:
         self.recordings.append(recording)
@@ -110,7 +113,7 @@ class Hooks:
 
 
 class WaitsForCaller(FakeVoiceSession):
-    """Says its script once the caller's first audio has arrived."""
+    """Says its script once the caller's first audio that is not silence has arrived."""
 
     def __init__(self, script: list[VoiceEvent], *, hang: bool) -> None:
         super().__init__(script)
@@ -119,7 +122,8 @@ class WaitsForCaller(FakeVoiceSession):
 
     async def send_audio(self, pcm16: bytes) -> None:
         await super().send_audio(pcm16)
-        self.heard.set()
+        if any(pcm16):
+            self.heard.set()
 
     async def events(self) -> AsyncIterator[VoiceEvent]:
         await self.heard.wait()
@@ -163,6 +167,19 @@ def client(app: FastAPI) -> Iterator[TestClient]:
 def control(app: FastAPI) -> FakeCallControl:
     fake: FakeCallControl = app.state.calling.control
     return fake
+
+
+def fake_clock(client: TestClient) -> FakeClock:
+    """A fake clock for the app's calls; set it before the call is answered."""
+    clock = FakeClock()
+    client.app.state.calling.clock = clock  # type: ignore[attr-defined]
+    return clock
+
+
+def advance(client: TestClient, clock: FakeClock, seconds: float) -> None:
+    """Move the app's fake clock on, from the test's thread, and let the app settle."""
+    assert client.portal is not None
+    client.portal.call(clock.advance, seconds)
 
 
 # --- Events as Azure sends them -----------------------------------------------------------
@@ -434,6 +451,24 @@ def test_event_webhook_rejects_bad_validation_token(
     assert accepted.json() == {"validationResponse": "512d38b6-c7b8-40c8-89fe-f46f9e9622b6"}
 
 
+@pytest.mark.parametrize("data", [{}, {"validationCode": 512}, {"validationCode": ""}])
+def test_a_handshake_without_a_validation_code_is_a_bad_request(
+    client: TestClient, calling_settings: Settings, data: dict[str, Any]
+) -> None:
+    handshake = [
+        {
+            "id": "validation-1",
+            "data": data,
+            "eventType": "Microsoft.EventGrid.SubscriptionValidationEvent",
+        }
+    ]
+
+    response = client.post(event_grid_url(calling_settings), json=handshake)
+
+    assert response.status_code == 400
+    assert "validationResponse" not in response.text
+
+
 # --- Admission ----------------------------------------------------------------------------
 
 
@@ -582,7 +617,7 @@ def test_the_media_socket_bridges_caller_and_agent_audio(
 
     with client.websocket_connect(media, headers=keys.header()) as socket:
         socket.send_text(AUDIO_METADATA)
-        socket.send_text(media_message(bytes(960), silent=True))  # skipped
+        socket.send_text(media_message(b"", silent=True))  # passed on as 20 ms of zeros
         socket.send_text(media_message(FRAME))
         outbound = json.loads(socket.receive_text())
         with pytest.raises(WebSocketDisconnect):
@@ -594,10 +629,12 @@ def test_the_media_socket_bridges_caller_and_agent_audio(
         "StopAudio": None,
     }
     [session] = hooks.sessions
-    assert session.audio_sent == [FRAME]
+    assert session.audio_sent == [bytes(960), FRAME]  # the turn detector needs the silence
     assert session.closed
     [record] = hooks.finished
     assert (record.call_id, record.channel, record.outcome) == (1, "browser", "completed")
+    [context] = hooks.finished_contexts
+    assert context.recording == "started"
     assert [turn.text for turn in record.transcript] == [
         "Thanks for calling Swanvik Dental Studio."
     ]
@@ -679,6 +716,7 @@ def test_the_media_socket_is_refused_without_proof(
     problem: str,
 ) -> None:
     hooks.script = []
+    clock = fake_clock(client)
     media, _ = connect_call(client, calling_settings, keys)
     path, _, token = media.partition("?token=")
     headers = keys.header()
@@ -694,6 +732,101 @@ def test_the_media_socket_is_refused_without_proof(
 
     with pytest.raises(WebSocketDisconnect), client.websocket_connect(media, headers=headers) as s:
         s.receive_text()
+
+    if problem != "second":
+        assert control(client.app).hang_ups == []  # type: ignore[arg-type]
+        assert client.app.state.calling.calls.get(1) is not None  # type: ignore[attr-defined]
+    # Nothing bridges the call within the timeout, so the caller is not left in silence.
+    advance(client, clock, BRIDGE_TIMEOUT_SECONDS)
+    assert control(client.app).hang_ups == ["connection-1"]  # type: ignore[arg-type]
+    assert client.app.state.calling.calls.get(1) is None  # type: ignore[attr-defined]
+
+
+def test_the_call_is_hung_up_only_after_the_agents_last_words_have_played(
+    client: TestClient, calling_settings: Settings, keys: CallAutomationKeys, hooks: Hooks
+) -> None:
+    clock = fake_clock(client)
+    hooks.script = [AudioOut(FRAME * 50)]  # one second of agent audio, sent at once
+    media, _ = connect_call(client, calling_settings, keys)
+
+    with client.websocket_connect(media, headers=keys.header()) as socket:
+        socket.send_text(media_message(FRAME))
+        socket.receive_text()
+        advance(client, clock, 1.0)  # the audio has played; the line's own buffer has not
+        assert control(client.app).hang_ups == []  # type: ignore[arg-type]
+        advance(client, clock, HANG_UP_GRACE_SECONDS / 2)
+        assert control(client.app).hang_ups == []  # type: ignore[arg-type]
+
+        advance(client, clock, HANG_UP_GRACE_SECONDS / 2)
+
+        assert control(client.app).hang_ups == ["connection-1"]  # type: ignore[arg-type]
+        with pytest.raises(WebSocketDisconnect):
+            socket.receive_text()
+
+
+@pytest.mark.parametrize("broken_part", ["handoff-hook", "run-call"])
+def test_a_call_whose_bridge_fails_is_hung_up(
+    client: TestClient,
+    calling_settings: Settings,
+    keys: CallAutomationKeys,
+    hooks: Hooks,
+    caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
+    broken_part: str,
+) -> None:
+    def broken_hook(context: CallContext) -> Any:
+        raise RuntimeError("the front desk hook broke")
+
+    async def broken_run_call(*args: Any) -> CallRecord:
+        raise RuntimeError("the call broke")
+
+    if broken_part == "handoff-hook":
+        client.app.state.calling.hooks.on_handoff = broken_hook  # type: ignore[attr-defined]
+    else:
+        monkeypatch.setattr("receptionist.calling.run_call", broken_run_call)
+    media, _ = connect_call(client, calling_settings, keys)
+
+    with (
+        pytest.raises(WebSocketDisconnect),
+        client.websocket_connect(media, headers=keys.header()) as socket,
+    ):
+        socket.receive_text()
+
+    assert control(client.app).hang_ups == ["connection-1"]  # type: ignore[arg-type]
+    assert "Call 1: the call failed: RuntimeError" in caplog.text
+    assert client.app.state.calling.calls.get(1) is None  # type: ignore[attr-defined]
+    [session] = hooks.sessions
+    assert session.closed
+    assert hooks.finished == []
+
+
+def test_proof_is_checked_before_call_automations_keys_are_fetched(
+    client: TestClient, calling_settings: Settings, keys: CallAutomationKeys
+) -> None:
+    lookups: list[str] = []
+
+    def counted(token: str) -> Any:
+        lookups.append(token)
+        return keys.find(token)
+
+    client.app.state.calling.verifier = AcsTokenVerifier(RESOURCE_ID, keys=counted)  # type: ignore[attr-defined]
+    answer = answer_browser_call(client, calling_settings)
+    callback = "/" + path_of(answer["callback_url"])
+    media = "/" + path_of(answer["media_url"])
+
+    refused = client.post(
+        f"{callback}?call=1&token=0.bad",
+        json=callback_event("CallConnected"),
+        headers=keys.header(),
+    )
+    with (
+        pytest.raises(WebSocketDisconnect),
+        client.websocket_connect(f"{media}?token=0.bad", headers=keys.header()),
+    ):
+        pass
+
+    assert refused.status_code == 401
+    assert lookups == []  # no key lookup for a request without the call's own token
 
 
 def test_a_voice_service_that_cannot_be_reached_ends_the_call(
@@ -800,6 +933,7 @@ def test_a_recording_that_fails_to_start_does_not_end_the_call(
     client: TestClient,
     calling_settings: Settings,
     keys: CallAutomationKeys,
+    hooks: Hooks,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     async def failing_recording(*args: Any, **kwargs: Any) -> str:
@@ -807,10 +941,16 @@ def test_a_recording_that_fails_to_start_does_not_end_the_call(
 
     control(client.app).start_recording = failing_recording  # type: ignore[arg-type, method-assign]
 
-    connect_call(client, calling_settings, keys)
+    media, _ = connect_call(client, calling_settings, keys)
 
     assert "Call 1: recording did not start: RuntimeError" in caplog.text
     assert client.app.state.calling.calls.get(1) is not None  # type: ignore[attr-defined]
+    with client.websocket_connect(media, headers=keys.header()) as socket:
+        socket.send_text(media_message(FRAME))
+        with pytest.raises(WebSocketDisconnect):
+            socket.receive_text()
+    [context] = hooks.finished_contexts  # the call went on, marked as not recorded
+    assert context.recording == "failed"
 
 
 def test_failures_after_the_call_are_logged_not_raised(
@@ -823,7 +963,7 @@ def test_failures_after_the_call_are_logged_not_raised(
     async def failing_hang_up(call_connection_id: str) -> None:
         raise RuntimeError("already gone")
 
-    async def failing_finish(record: CallRecord) -> None:
+    async def failing_finish(record: CallRecord, context: CallContext) -> None:
         raise RuntimeError("database down")
 
     control(client.app).hang_up = failing_hang_up  # type: ignore[method-assign]

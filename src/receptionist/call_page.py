@@ -9,7 +9,9 @@ The live transcript is a Server-Sent Events stream, `GET /api/transcript?caller=
 keyed by the caller identity `POST /api/token` handed out; it ends with the call.
 """
 
+import base64
 import functools
+import hashlib
 import hmac
 import json
 import logging
@@ -42,6 +44,41 @@ PAGE_HEADERS = {
     "X-Content-Type-Options": "nosniff",
     "X-Frame-Options": "DENY",
 }
+
+# Where the call page may load from and connect to:
+# - scripts: this app (call.js) and jsDelivr, which serves the pinned ACS Calling SDK;
+# - styles: this app and the page's one inline <style> block, by its hash;
+# - connections: this app (the token and the live transcript) and the domains Microsoft
+#   lists for the ACS Calling SDK's signaling, registration and telemetry (Azure
+#   Communication Services network requirements); call media itself goes over WebRTC;
+# - workers and media from blob: URLs, which the SDK may create for its audio.
+CALL_SDK_HOSTS = ("*.skype.com", "*.microsoft.com", "*.azure.net", "*.azure.com", "*.office.com")
+
+
+@functools.cache
+def _content_security_policy() -> str:
+    # The page's one inline <style> block, allowed by its hash.
+    style = _asset("call.html").split("<style>", 1)[1].split("</style>", 1)[0]
+    style_hash = base64.b64encode(hashlib.sha256(style.encode()).digest())
+    connect = " ".join(
+        f"{scheme}://{host}" for host in CALL_SDK_HOSTS for scheme in ("https", "wss")
+    )
+    return "; ".join(
+        [
+            "default-src 'self'",
+            "script-src 'self' https://cdn.jsdelivr.net",
+            f"style-src 'self' 'sha256-{style_hash.decode()}'",
+            f"connect-src 'self' {connect}",
+            "img-src 'self' data:",
+            "media-src 'self' blob:",
+            "worker-src 'self' blob:",
+            "object-src 'none'",
+            "base-uri 'none'",
+            "form-action 'none'",
+            "frame-ancestors 'none'",
+        ]
+    )
+
 
 router = APIRouter()
 
@@ -108,7 +145,10 @@ async def call_page(request: Request, key: str | None = Query(default=None)) -> 
         return response
     if not _is_owner(request):
         return _unauthorized()
-    return HTMLResponse(_asset("call.html"), headers=PAGE_HEADERS)
+    return HTMLResponse(
+        _asset("call.html"),
+        headers={**PAGE_HEADERS, "Content-Security-Policy": _content_security_policy()},
+    )
 
 
 @router.get("/call.js", include_in_schema=False)

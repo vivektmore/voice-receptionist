@@ -6,7 +6,7 @@ from receptionist.config import Settings
 
 REQUIRED_ENV = {
     "DATABASE_URL": "postgresql+psycopg://receptionist:receptionist@localhost:5432/receptionist",
-    "ACCESS_KEY": "test-access-key-secret",
+    "ACCESS_KEY": "test-access-key-test-access-key-test",
     "ACS_CONNECTION_STRING": "endpoint=https://acs.example.com/;accesskey=test-acs-secret",
     "VOICE_LIVE_ENDPOINT": "https://voice-live.example.com",
     "VOICE_LIVE_API_KEY": "test-voice-live-secret",

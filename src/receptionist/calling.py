@@ -16,19 +16,27 @@ own purpose and call, never the access key:
 Callbacks and the media socket must also carry Call Automation's signed token
 (`Authorization: Bearer`), checked against its published keys.
 
-The call is recorded from `CallConnected` when `RECORDING_CONTAINER_URL` is set. What
-happens on a handoff, after a call and when a recording is ready is up to `CallingHooks`.
+The call is recorded from `CallConnected` when `RECORDING_CONTAINER_URL` is set; a recording
+that fails to start leaves the call going, marked as not recorded. What happens on a handoff,
+after a call and when a recording is ready is up to `CallingHooks`.
+
+Every answered call has a watchdog, so no call is left open with nobody on our side: it is
+hung up if its media socket has not opened `BRIDGE_TIMEOUT_SECONDS` after answering, and in
+any case `MAX_CALL_SECONDS` after answering. The call also ends when Call Automation reports
+`CallDisconnected` or `MediaStreamingFailed`, or when the bridge fails.
 """
 
 import argparse
 import logging
 from collections import OrderedDict
-from collections.abc import Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from typing import Any, Literal
 
 import anyio
+import anyio.abc
 from fastapi import APIRouter, Query, Request, WebSocket
 from fastapi.responses import JSONResponse, Response
 from sqlalchemy import Engine
@@ -75,6 +83,15 @@ MEDIA_TOKEN_LIFETIME = timedelta(minutes=10)  # from answering to the media sock
 CALLBACK_TOKEN_LIFETIME = timedelta(hours=1)  # the call and its recording's state events
 REMEMBERED_CALLS = 1000  # server call ids kept to match recordings and repeated deliveries
 POLICY_VIOLATION = 1008
+# ACS opens the media socket as it answers; a call whose socket has not opened by then has
+# a caller hearing silence, so it is hung up.
+BRIDGE_TIMEOUT_SECONDS = 15.0
+# The most hanging up may take when the bridge ends, even while the app shuts down.
+HANG_UP_TIMEOUT_SECONDS = 10.0
+
+# Whether the call is being recorded: "off" (no container set), "pending" (until
+# `CallConnected`), "started", or "failed" (it was meant to be recorded and is not).
+type RecordingStatus = Literal["off", "pending", "started", "failed"]
 
 
 # --- Hooks --------------------------------------------------------------------------------
@@ -88,6 +105,7 @@ class CallContext:
     channel: CallChannel
     call_connection_id: str | None
     server_call_id: str | None
+    recording: RecordingStatus
 
 
 type HandoffProvider = Callable[[CallContext], HandoffSink]
@@ -103,13 +121,14 @@ def no_front_desk(context: CallContext) -> HandoffSink:
     return ring
 
 
-async def log_finished_call(record: CallRecord) -> None:
+async def log_finished_call(record: CallRecord, context: CallContext) -> None:
     logger.info(
-        "Call %s finished (%s): outcome=%s duration_s=%.1f",
+        "Call %s finished (%s): outcome=%s duration_s=%.1f recording=%s",
         record.call_id,
         record.channel,
         record.outcome,
         record.duration_seconds,
+        context.recording,
     )
 
 
@@ -137,7 +156,8 @@ class CallingHooks:
     """What other parts of the app plug into a call; each has a safe default."""
 
     on_handoff: HandoffProvider = no_front_desk
-    on_call_finished: Callable[[CallRecord], Awaitable[None]] = log_finished_call
+    # Gets the call's record and, in its context, whether the call was recorded.
+    on_call_finished: Callable[[CallRecord, CallContext], Awaitable[None]] = log_finished_call
     on_recording_ready: Callable[[RecordingReady], Awaitable[None]] = log_recording
     on_call_event: Callable[[CallContext, CallbackEvent], Awaitable[None]] = log_call_event
     voice_session_factory: Callable[[Settings], Awaitable[VoiceSession]] = open_voice_live
@@ -154,8 +174,11 @@ class ActiveCall:
     callback_url: str  # handed to Call Automation once, so every request uses the same token
     call_connection_id: str | None = None
     server_call_id: str | None = None
+    recording: RecordingStatus = "off"
     bridged: bool = False
+    over: bool = False  # hung up by us, or disconnected on ACS's side
     disconnected: anyio.Event = field(default_factory=anyio.Event)
+    watchdog: anyio.CancelScope = field(default_factory=anyio.CancelScope)
 
     def context(self) -> CallContext:
         return CallContext(
@@ -163,6 +186,7 @@ class ActiveCall:
             channel=self.channel,
             call_connection_id=self.call_connection_id,
             server_call_id=self.server_call_id,
+            recording=self.recording,
         )
 
 
@@ -182,6 +206,10 @@ class CallRegistry:
         _remember(self._contexts, incoming_call_context, None)
         return True
 
+    def forget_delivery(self, incoming_call_context: str) -> None:
+        """Handling it failed: Event Grid's retry is handled afresh."""
+        self._contexts.pop(incoming_call_context, None)
+
     def add(self, call: ActiveCall) -> None:
         self._calls[call.call_id] = call
 
@@ -194,7 +222,9 @@ class CallRegistry:
         return self._calls.get(call_id)
 
     def remove(self, call: ActiveCall) -> None:
+        """The call is over for this process; its watchdog stops."""
         self._calls.pop(call.call_id, None)
+        call.watchdog.cancel()
 
     @property
     def server_call_ids(self) -> dict[str, int]:
@@ -269,6 +299,19 @@ class Calling:
     feeds: TranscriptFeeds = field(default_factory=TranscriptFeeds)
     _agent_id: str | None = None
     _agent_lock: anyio.Lock | None = None
+    _tasks: anyio.abc.TaskGroup | None = None
+
+    @asynccontextmanager
+    async def running(self) -> AsyncIterator[None]:
+        """While the app serves: calls are answered only inside this, which runs their
+        watchdogs."""
+        async with anyio.create_task_group() as tasks:
+            self._tasks = tasks
+            try:
+                yield
+            finally:
+                self._tasks = None
+                tasks.cancel_scope.cancel()
 
     @classmethod
     def create(cls, settings: Settings, engine: Engine) -> "Calling":
@@ -337,6 +380,15 @@ class Calling:
         if not self.calls.first_delivery(call.incoming_call_context):
             logger.info("Ignored a repeated incoming call event")
             return
+        handled = False
+        try:
+            await self._admit(call)
+            handled = True
+        finally:
+            if not handled:
+                self.calls.forget_delivery(call.incoming_call_context)
+
+    async def _admit(self, call: IncomingCall) -> None:
         agent = None if call.to.is_phone else await self.agent_id()
         admission = admit(call, self.settings, agent)
         if admission.action == "ignore":
@@ -351,12 +403,16 @@ class Calling:
         await self._answer(call, admission.channel)
 
     async def _answer(self, call: IncomingCall, channel: CallChannel) -> None:
+        tasks = self._tasks
+        if tasks is None:
+            raise RuntimeError("The calling service is not running.")
         call_id = await self.store.start(channel, self.clock.now())
         active = ActiveCall(
             call_id=call_id,
             channel=channel,
             caller_id=call.caller.raw_id if channel == "browser" else None,
             callback_url=self.callback_url(call_id),
+            recording="off" if self.settings.recording_container_url is None else "pending",
         )
         self.calls.add(active)
         try:
@@ -372,7 +428,33 @@ class Calling:
             return
         active.call_connection_id = answered.call_connection_id
         self.calls.connected(active, answered.server_call_id or call.server_call_id)
+        tasks.start_soon(self._watch, active, self.clock.monotonic())
         logger.info("Call %s answered (%s)", call_id, channel)
+
+    async def _watch(self, active: ActiveCall, answered_at: float) -> None:
+        """Hang up a call whose media never connects, and every call at its time cap
+        counted from answering. Stopped when the call is removed."""
+        with active.watchdog:
+            await self.clock.sleep(BRIDGE_TIMEOUT_SECONDS)
+            if not active.bridged:
+                logger.warning(
+                    "Call %s: no media connection %.0f s after answering; hanging up",
+                    active.call_id,
+                    BRIDGE_TIMEOUT_SECONDS,
+                )
+                await self._end(active)
+                return
+            cap = self.settings.max_call_seconds
+            await self.clock.sleep(cap - (self.clock.monotonic() - answered_at))
+            logger.warning("Call %s: %s s since answering; hanging up", active.call_id, cap)
+            await self._end(active)
+
+    async def _end(self, active: ActiveCall) -> None:
+        """Hang up for everyone; a bridged call's bridge then winds down and removes it."""
+        await self._hang_up(active)
+        active.disconnected.set()
+        if not active.bridged:
+            self.calls.remove(active)
 
     async def recording_ready(self, subject: str, data: dict[str, Any]) -> None:
         recording = parse_recording_ready(subject, data, self.calls.server_call_ids)
@@ -389,15 +471,22 @@ class Calling:
             self.calls.connected(active, event.server_call_id)
             await self._start_recording(active)
         elif event.type == "CallDisconnected":
-            active.disconnected.set()
-            if not active.bridged:
-                self.calls.remove(active)
+            active.over = True  # nothing left to hang up
+            await self._end(active)
+        elif event.type == "MediaStreamingFailed":
+            logger.error("Call %s: media streaming failed; hanging up", active.call_id)
+            await self._end(active)
         await self.hooks.on_call_event(active.context(), event)
 
     async def _start_recording(self, active: ActiveCall) -> None:
         container = self.settings.recording_container_url
-        if container is None or active.server_call_id is None:
+        if container is None:
             logger.info("Call %s: recording is off", active.call_id)
+            active.recording = "off"
+            return
+        if active.server_call_id is None:
+            logger.error("Call %s: not recorded: no server call id", active.call_id)
+            active.recording = "failed"
             return
         try:
             recording_id = await self.control.start_recording(
@@ -406,8 +495,11 @@ class Calling:
                 container_url=container,
             )
         except Exception as exc:
+            # The call goes on unrecorded; `recording` tells the hooks so.
             logger.error("Call %s: recording did not start: %s", active.call_id, type(exc).__name__)
+            active.recording = "failed"
             return
+        active.recording = "started"
         logger.info("Call %s: recording %s started", active.call_id, recording_id)
 
     # --- The media socket ---
@@ -429,39 +521,58 @@ class Calling:
             session,
             lambda line_: self.feeds.publish(caller_id, line_) if caller_id else None,
         )
-        orchestrator = CallOrchestrator(
-            tapped,
-            self.settings,
-            call_id=active.call_id,
-            channel=active.channel,
-            tools=self.tools,
-            clock=self.clock,
-            on_barge_in=line.stop_audio,
-        )
+        record: CallRecord | None = None
         try:
+            orchestrator = CallOrchestrator(
+                tapped,
+                self.settings,
+                call_id=active.call_id,
+                channel=active.channel,
+                tools=self.tools,
+                clock=self.clock,
+                on_barge_in=line.stop_audio,
+            )
             record = await run_call(line, orchestrator, self.hooks.on_handoff(active.context()))
             if not line.caller_left and record.outcome != "handed_off":
                 await line.wait_for_playback()
-                await self._hang_up(active)
+        except Exception as exc:
+            logger.error("Call %s: the call failed: %s", active.call_id, type(exc).__name__)
+        finally:
+            # Also when the bridge is cancelled (the app shutting down): a caller left on a
+            # line nobody serves is hung up.
+            if caller_id:
+                self.feeds.end(caller_id)
+            self.calls.remove(active)
+            with anyio.CancelScope(shield=True), anyio.move_on_after(HANG_UP_TIMEOUT_SECONDS):
+                if record is None:
+                    await _close_quietly(tapped)  # the orchestrator closes it when it runs
+                if not line.caller_left and (record is None or record.outcome != "handed_off"):
+                    await self._hang_up(active)
+                await line.close()
+        if record is not None:
             try:
-                await self.hooks.on_call_finished(record)
+                await self.hooks.on_call_finished(record, active.context())
             except Exception as exc:
                 logger.error(
                     "Call %s: finishing the call failed: %s", active.call_id, type(exc).__name__
                 )
-        finally:
-            if caller_id:
-                self.feeds.end(caller_id)
-            self.calls.remove(active)
-            await line.close()
 
     async def _hang_up(self, active: ActiveCall) -> None:
-        if active.call_connection_id is None:
+        """Hang up for everyone, once; not a call that was never answered or is over."""
+        if active.call_connection_id is None or active.over:
             return
+        active.over = True
         try:
             await self.control.hang_up(active.call_connection_id)
         except Exception as exc:
             logger.warning("Call %s: hanging up failed: %s", active.call_id, type(exc).__name__)
+
+
+async def _close_quietly(session: VoiceSession) -> None:
+    try:
+        await session.close()
+    except Exception as exc:
+        logger.debug("Closing the voice session failed: %s", type(exc).__name__)
 
 
 # --- Routes -------------------------------------------------------------------------------
@@ -501,8 +612,11 @@ async def event_grid(request: Request, token: str = Query(default="")) -> Respon
             continue
         try:
             if kind == SUBSCRIPTION_VALIDATION:
+                code = data.get("validationCode")
+                if not isinstance(code, str) or not code:
+                    return JSONResponse({"error": "no validation code"}, status_code=400)
                 logger.info("Event Grid subscription validated")
-                return JSONResponse({"validationResponse": data.get("validationCode")})
+                return JSONResponse({"validationResponse": code})
             if kind == INCOMING_CALL:
                 await calling.incoming(data)
             elif kind == RECORDING_FILE_STATUS_UPDATED:
@@ -517,8 +631,11 @@ async def call_automation_callback(
     request: Request, call: int = Query(), token: str = Query(default="")
 ) -> Response:
     calling = _calling(request)
-    signed = await calling.verifier.verify(request.headers.get("authorization"))
-    if not (signed and calling.accepts("callback", call, token)):
+    # The call's own token first: it costs nothing, while the signature may need a key fetch.
+    if not (
+        calling.accepts("callback", call, token)
+        and await calling.verifier.verify(request.headers.get("authorization"))
+    ):
         logger.warning("Refused a Call Automation callback for call %s", call)
         return UNAUTHORIZED
     events = await _events(request)
@@ -534,12 +651,13 @@ async def call_automation_callback(
 @router.websocket("/media/{call_id}")
 async def media(websocket: WebSocket, call_id: int, token: str = Query(default="")) -> None:
     calling = _calling(websocket)
-    signed = await calling.verifier.verify(websocket.headers.get("authorization"))
     active = calling.calls.get(call_id)
+    # The cheap checks first: the signature may need a key fetch.
     if (
-        not (signed and calling.accepts("media", call_id, token))
+        not calling.accepts("media", call_id, token)
         or active is None
         or active.bridged
+        or not await calling.verifier.verify(websocket.headers.get("authorization"))
     ):
         logger.warning("Refused a media connection for call %s", call_id)
         await websocket.close(code=POLICY_VIOLATION)

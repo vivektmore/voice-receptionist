@@ -13,7 +13,7 @@ from receptionist.db import Patient, Provider, session_scope
 
 @pytest.fixture
 def settings() -> Settings:
-    return Settings.model_construct(access_key=SecretStr("test-access-key"))
+    return Settings.model_construct(access_key=SecretStr("test-access-key-test-access-key-test"))
 
 
 @pytest.fixture

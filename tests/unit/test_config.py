@@ -37,6 +37,28 @@ def test_load_settings_names_invalid_variable(full_env: pytest.MonkeyPatch) -> N
     assert "Invalid environment variable: MAX_CALL_SECONDS" in str(exc_info.value)
 
 
+@pytest.mark.parametrize("key", ["change-me", " " * 40, "k" * 31])
+def test_a_short_access_key_stops_the_app_with_a_clear_message(
+    full_env: pytest.MonkeyPatch, key: str
+) -> None:
+    full_env.setenv("ACCESS_KEY", key)
+
+    with pytest.raises(SystemExit) as exc_info:
+        load_settings()
+
+    message = str(exc_info.value)
+    assert "Invalid environment variable: ACCESS_KEY" in message
+    assert "at least 32 characters" in message
+    assert "secrets.token_urlsafe(32)" in message
+    assert key.strip() == "" or key not in message  # the value itself is never shown
+
+
+def test_a_32_character_access_key_is_enough(full_env: pytest.MonkeyPatch) -> None:
+    full_env.setenv("ACCESS_KEY", "k" * 32)
+
+    assert load_settings().access_key.get_secret_value() == "k" * 32
+
+
 def test_max_call_seconds_cannot_exceed_five_minutes(full_env: pytest.MonkeyPatch) -> None:
     full_env.setenv("MAX_CALL_SECONDS", "301")
 
@@ -84,7 +106,7 @@ def test_load_settings_reads_environment(full_env: pytest.MonkeyPatch) -> None:
     settings = load_settings()
 
     assert settings.public_base_url == "https://receptionist.example.com"
-    assert settings.access_key.get_secret_value() == "test-access-key-secret"
+    assert settings.access_key.get_secret_value() == "test-access-key-test-access-key-test"
     assert settings.max_call_seconds == 300
     assert settings.handoff_ring_seconds == 20
     assert settings.acs_phone_number is None
