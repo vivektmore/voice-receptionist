@@ -3,6 +3,7 @@
 import logging
 
 import anyio
+import anyio.lowlevel
 import pytest
 
 from fakes.fake_acs import AGENT_ID, CALLER_ID, FakeCallControl, FakeIdentities
@@ -476,3 +477,157 @@ async def test_a_voice_session_that_fails_to_close_is_logged(
     await _close_quietly(Unclosable())  # type: ignore[arg-type]
 
     assert "Closing the voice session failed: OSError" in caplog.text
+
+
+# --- Hanging up, the media socket's checks and shutting down ------------------------------
+
+
+class HeldHangUp(FakeCallControl):
+    """A hang-up that waits for `release`, to race it against a cancellation."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.started = anyio.Event()
+        self.release = anyio.Event()
+
+    async def hang_up(self, call_connection_id: str) -> None:
+        self.started.set()
+        await self.release.wait()
+        await super().hang_up(call_connection_id)
+
+
+@pytest.mark.anyio
+async def test_a_cancelled_caller_cannot_cancel_the_only_hang_up(settings: Settings) -> None:
+    calling = make_calling(settings)
+    control = HeldHangUp()
+    calling.control = control
+    active = ActiveCall(
+        call_id=5, channel="phone", caller_id=None, callback_url="", call_connection_id="c-5"
+    )
+
+    with anyio.fail_after(5):
+        async with anyio.create_task_group() as tasks:
+            tasks.start_soon(calling._hang_up, active)
+            await control.started.wait()
+            tasks.cancel_scope.cancel()  # a racing remove() or watchdog cancel
+            control.release.set()
+
+    assert control.hang_ups == ["c-5"]
+
+
+@pytest.mark.anyio
+async def test_a_hang_up_that_never_returns_is_given_up_on(
+    settings: Settings, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    monkeypatch.setattr("receptionist.calling.HANG_UP_TIMEOUT_SECONDS", 0.01)
+    calling = make_calling(settings)
+    calling.control = HeldHangUp()
+    active = ActiveCall(
+        call_id=6, channel="phone", caller_id=None, callback_url="", call_connection_id="c-6"
+    )
+
+    with anyio.fail_after(5):
+        await calling._hang_up(active)
+
+    assert active.over
+    assert "Call 6: hanging up took too long" in caplog.text
+
+
+class SlowVerifier:
+    """Checks a token after something else has happened to the call meanwhile."""
+
+    def __init__(self, meanwhile: object) -> None:
+        self.meanwhile = meanwhile
+
+    async def verify(self, authorization: str | None) -> bool:
+        self.meanwhile()  # type: ignore[operator]
+        await anyio.lowlevel.checkpoint()
+        return True
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("meanwhile", ["hung-up", "removed", "bridged", "replaced"])
+async def test_the_media_socket_is_refused_if_the_call_changed_while_its_token_was_checked(
+    settings: Settings, meanwhile: str
+) -> None:
+    calling = answering_calling(settings)
+
+    with anyio.fail_after(5):
+        async with calling.running():
+            await calling.incoming(BROWSER_CALL)
+            active = calling.calls.get(1)
+            assert active is not None
+            token = calling.media_url(1).rsplit("token=", 1)[1]
+
+            def change() -> None:
+                assert active is not None
+                if meanwhile == "hung-up":
+                    active.over = True
+                elif meanwhile == "removed":
+                    calling.calls.remove(active)
+                elif meanwhile == "bridged":
+                    active.bridged = True
+                else:
+                    calling.calls.add(
+                        ActiveCall(call_id=1, channel="browser", caller_id=None, callback_url="")
+                    )
+
+            calling.verifier = SlowVerifier(change)  # type: ignore[assignment]
+
+            assert await calling.claim_media(1, token, "Bearer t") is None
+
+
+@pytest.mark.anyio
+async def test_the_media_socket_claims_a_call_once(settings: Settings) -> None:
+    calling = answering_calling(settings)
+    calling.verifier = SlowVerifier(lambda: None)  # type: ignore[assignment]
+
+    with anyio.fail_after(5):
+        async with calling.running():
+            await calling.incoming(BROWSER_CALL)
+            token = calling.media_url(1).rsplit("token=", 1)[1]
+
+            claimed = await calling.claim_media(1, token, "Bearer t")
+            again = await calling.claim_media(1, token, "Bearer t")
+
+            assert claimed is calling.calls.get(1)
+            assert claimed is not None
+            assert claimed.bridged
+            assert again is None
+
+
+@pytest.mark.anyio
+async def test_shutting_down_hangs_up_answered_calls_that_never_bridged(
+    settings: Settings,
+) -> None:
+    calling = answering_calling(settings)
+
+    with anyio.fail_after(5):
+        async with calling.running():
+            await calling.incoming(BROWSER_CALL)
+            await calling.incoming({**BROWSER_CALL, "incomingCallContext": "context-2"})
+            bridged = calling.calls.get(2)
+            assert bridged is not None
+            bridged.bridged = True  # its bridge hangs it up itself
+
+    assert hang_ups(calling) == ["connection-1"]
+    assert calling.calls.get(1) is None
+
+
+@pytest.mark.anyio
+async def test_the_watchdog_never_waits_past_the_cap_for_the_media_socket(
+    settings: Settings,
+) -> None:
+    calling = answering_calling(settings)
+    calling.settings = calling.settings.model_copy(update={"max_call_seconds": 10})
+    clock: FakeClock = calling.clock  # type: ignore[assignment]
+
+    with anyio.fail_after(5):
+        async with calling.running():
+            await calling.incoming(BROWSER_CALL)
+            await clock.advance(9)
+            assert hang_ups(calling) == []
+
+            await clock.advance(1)
+
+            assert hang_ups(calling) == ["connection-1"]

@@ -22,7 +22,8 @@ after a call and when a recording is ready is up to `CallingHooks`.
 
 Every answered call has a watchdog, so no call is left open with nobody on our side: it is
 hung up if its media socket has not opened `BRIDGE_TIMEOUT_SECONDS` after answering, and in
-any case `MAX_CALL_SECONDS` after answering. The call also ends when Call Automation reports
+any case `MAX_CALL_SECONDS` after answering; when the app shuts down, a call that has not
+bridged is hung up too. The call also ends when Call Automation reports
 `CallDisconnected` or `MediaStreamingFailed`, or when the bridge fails.
 """
 
@@ -33,7 +34,7 @@ from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
-from typing import Any, Literal
+from typing import Any, Literal, TypeGuard
 
 import anyio
 import anyio.abc
@@ -221,6 +222,10 @@ class CallRegistry:
     def get(self, call_id: int) -> ActiveCall | None:
         return self._calls.get(call_id)
 
+    def unbridged(self) -> list[ActiveCall]:
+        """Answered calls whose media socket has not opened."""
+        return [call for call in self._calls.values() if not call.bridged]
+
     def remove(self, call: ActiveCall) -> None:
         """The call is over for this process; its watchdog stops."""
         self._calls.pop(call.call_id, None)
@@ -312,6 +317,10 @@ class Calling:
             finally:
                 self._tasks = None
                 tasks.cancel_scope.cancel()
+                # A call answered but never bridged has no bridge to hang it up.
+                with anyio.CancelScope(shield=True), anyio.move_on_after(HANG_UP_TIMEOUT_SECONDS):
+                    for active in self.calls.unbridged():
+                        await self._end(active)
 
     @classmethod
     def create(cls, settings: Settings, engine: Engine) -> "Calling":
@@ -434,8 +443,9 @@ class Calling:
     async def _watch(self, active: ActiveCall, answered_at: float) -> None:
         """Hang up a call whose media never connects, and every call at its time cap
         counted from answering. Stopped when the call is removed."""
+        cap = self.settings.max_call_seconds
         with active.watchdog:
-            await self.clock.sleep(BRIDGE_TIMEOUT_SECONDS)
+            await self.clock.sleep(min(BRIDGE_TIMEOUT_SECONDS, cap))
             if not active.bridged:
                 logger.warning(
                     "Call %s: no media connection %.0f s after answering; hanging up",
@@ -444,7 +454,6 @@ class Calling:
                 )
                 await self._end(active)
                 return
-            cap = self.settings.max_call_seconds
             await self.clock.sleep(cap - (self.clock.monotonic() - answered_at))
             logger.warning("Call %s: %s s since answering; hanging up", active.call_id, cap)
             await self._end(active)
@@ -562,10 +571,35 @@ class Calling:
         if active.call_connection_id is None or active.over:
             return
         active.over = True
-        try:
-            await self.control.hang_up(active.call_connection_id)
-        except Exception as exc:
-            logger.warning("Call %s: hanging up failed: %s", active.call_id, type(exc).__name__)
+        # Shielded: once `over` is set this is the call's only hang-up, so a racing
+        # cancellation (the call being removed, its watchdog stopping) must not stop it.
+        with anyio.move_on_after(HANG_UP_TIMEOUT_SECONDS, shield=True) as scope:
+            try:
+                await self.control.hang_up(active.call_connection_id)
+            except Exception as exc:
+                logger.warning("Call %s: hanging up failed: %s", active.call_id, type(exc).__name__)
+        if scope.cancelled_caught:
+            logger.warning("Call %s: hanging up took too long; gave up", active.call_id)
+
+    async def claim_media(
+        self, call_id: int, token: str, authorization: str | None
+    ) -> ActiveCall | None:
+        """The call a media socket may bridge, marked bridged; None to refuse the socket.
+        The cheap checks come first, because the signature may need a key fetch; and they
+        are made again after it, because the call may have ended or been claimed meanwhile."""
+        active = self.calls.get(call_id)
+        if not self.accepts("media", call_id, token) or not _claimable(active):
+            return None
+        if not await self.verifier.verify(authorization):
+            return None
+        if self.calls.get(call_id) is not active or not _claimable(active):
+            return None
+        active.bridged = True
+        return active
+
+
+def _claimable(active: ActiveCall | None) -> TypeGuard[ActiveCall]:
+    return active is not None and not active.bridged and not active.over
 
 
 async def _close_quietly(session: VoiceSession) -> None:
@@ -651,18 +685,11 @@ async def call_automation_callback(
 @router.websocket("/media/{call_id}")
 async def media(websocket: WebSocket, call_id: int, token: str = Query(default="")) -> None:
     calling = _calling(websocket)
-    active = calling.calls.get(call_id)
-    # The cheap checks first: the signature may need a key fetch.
-    if (
-        not calling.accepts("media", call_id, token)
-        or active is None
-        or active.bridged
-        or not await calling.verifier.verify(websocket.headers.get("authorization"))
-    ):
+    active = await calling.claim_media(call_id, token, websocket.headers.get("authorization"))
+    if active is None:
         logger.warning("Refused a media connection for call %s", call_id)
         await websocket.close(code=POLICY_VIOLATION)
         return
-    active.bridged = True
     await websocket.accept()
     await calling.bridge(websocket, active)
 
