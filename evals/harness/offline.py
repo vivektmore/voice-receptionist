@@ -61,6 +61,7 @@ from receptionist.voice_session import (
     ResponseStarted,
     SessionError,
     SpeechStarted,
+    SpeechStopped,
     UserTranscript,
     VoiceEvent,
 )
@@ -211,6 +212,7 @@ class ScriptedSession(FakeVoiceSession):
                 if step == "caller_interrupts":
                     # Audio of the response the caller cut off, arriving late: never played.
                     yield self._deliver(AudioOut(CHUNK))
+                yield self._deliver(SpeechStopped())  # the service hears the caller stop
                 yield self._deliver(UserTranscript(text, final=True))
                 yield self._deliver(ResponseStarted())  # turn detection starts a response
             case AgentStep(agent=text, audio_seconds=seconds, cut_off=cut_off):

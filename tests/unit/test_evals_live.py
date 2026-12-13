@@ -30,7 +30,14 @@ from harness.live import (
 )
 from harness.scenario import GREETING_LINE, SCENARIO_DIR, Refs, load_scenarios, spoken_date
 from receptionist.config import Settings
-from receptionist.voice_session import AgentTranscript, AudioOut, ResponseStarted
+from receptionist.voice_session import (
+    AgentTranscript,
+    AudioOut,
+    ResponseStarted,
+    SpeechStarted,
+    SpeechStopped,
+    UserTranscript,
+)
 
 pytestmark = pytest.mark.anyio
 
@@ -126,6 +133,25 @@ async def test_a_barge_in_cancels_the_running_response_before_the_turn(
         "response.create",
     ]
     assert json.dumps(connection.sent[4]).count("Sorry, it's me again.") == 1
+
+
+async def test_a_typed_barge_in_starts_and_ends_the_callers_speech(settings: Settings) -> None:
+    # The call drops the agent's audio on the start, and times a later silence from the end.
+    connection = FakeConnection()
+
+    async def connect() -> FakeConnection:
+        return connection
+
+    session = LiveTextSession(settings, Refs(), connect=connect)
+    await session.open()
+    await session.send_text("Sorry, it's me again.", barge_in=True)
+
+    assert list(session._injected) == [
+        SpeechStarted(),
+        SpeechStopped(),
+        UserTranscript("Sorry, it's me again.", final=True),
+    ]
+    await session.close()
 
 
 def rows() -> list[LiveRow]:

@@ -54,6 +54,7 @@ from receptionist.voice_session import (
     FunctionCall,
     ResponseStarted,
     SpeechStarted,
+    SpeechStopped,
     UserTranscript,
     VoiceEvent,
     VoiceLiveUnavailable,
@@ -214,7 +215,8 @@ class LiveTextSession(AzureVoiceLiveSession):
     async def send_text(self, text: str, *, barge_in: bool = False) -> None:
         """Send a caller turn and ask for a response, cutting off a running one first."""
         if barge_in:
-            self._injected.append(SpeechStarted())  # the call drops the agent's queued audio
+            # The call drops the agent's queued audio; the typed turn is then over at once.
+            self._injected.extend((SpeechStarted(), SpeechStopped()))
         self._injected.append(UserTranscript(text, final=True))
         # Reset before sending: the service may start the new response before a send returns.
         self._fresh = self._replied = self._speaking = False

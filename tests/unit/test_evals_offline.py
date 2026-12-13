@@ -180,6 +180,27 @@ async def test_the_silent_callers_closing_line_and_outcome_are_checked(engine: E
 
 
 @pytest.mark.integration
+async def test_a_caller_who_speaks_then_goes_quiet_is_asked_and_the_call_ends(
+    engine: Engine,
+) -> None:
+    """A scripted caller turn ends the caller's speech, so a silence after it is timed."""
+    [scenario] = load_scenarios(SCENARIO_DIR, names=["hours_question"])
+    data = scenario.model_dump()
+    data["caller_turns"] = data["caller_turns"][:1]
+    data["script"] = data["script"][:2]  # the caller asks, the agent answers, then nothing
+    data["expect"].update(
+        tools_called=[],
+        statuses=[],
+        lines=["GREETING_LINE", "REPROMPT_LINE", "SILENCE_CLOSING_LINE"],
+        outcome="caller_silent",
+    )
+
+    result = await run_offline(Scenario.model_validate(data), engine)
+
+    assert result.failures == []
+
+
+@pytest.mark.integration
 async def test_settings_the_app_would_refuse_fail_the_scenario(engine: Engine) -> None:
     [scenario] = load_scenarios(SCENARIO_DIR, names=["hours_question"])
     data = scenario.model_dump()

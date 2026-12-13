@@ -41,6 +41,7 @@ from receptionist.voice_session import (
     ResponseStarted,
     SessionError,
     SpeechStarted,
+    SpeechStopped,
     TurnLatency,
     Usage,
     UserTranscript,
@@ -1495,6 +1496,7 @@ def caller_turn(text: str, reply: str) -> list[VoiceEvent]:
     """The caller says something and the model answers it."""
     return [
         SpeechStarted(),
+        SpeechStopped(),
         UserTranscript(text, final=True),
         *echo(reply),
     ]
@@ -1647,8 +1649,8 @@ async def test_caller_speech_restarts_the_silence_and_a_later_silence_is_asked_a
     session.wait_before = {
         0: session.spoken(GREETING),
         3: first_words,
-        8: session.spoken(REPROMPT_LINE),
-        11: second_words,
+        9: session.spoken(REPROMPT_LINE),
+        12: second_words,
     }
     orchestrator = make(
         session,
@@ -1721,10 +1723,88 @@ async def test_a_caller_heard_only_by_their_transcript_also_counts_as_answering(
             tg.cancel_scope.cancel()
 
 
+async def test_a_late_transcript_does_not_end_the_callers_next_turn(settings: Settings) -> None:
+    # The caller pauses, the service starts answering, and the caller goes on talking (a
+    # new turn, which cuts the answer off). The first turn's transcript arrives while the
+    # caller is still talking: the call must not take that as the end of their speech.
+    clock = FakeClock()
+    stopped = anyio.Event()
+    session = Script(
+        [
+            SpeechStarted(),
+            SpeechStopped(),
+            ResponseStarted(),  # the service answers the pause
+            SpeechStarted(),  # the caller goes on, cutting it off
+            UserTranscript("I'd like to book", final=True),  # the first turn's words
+            SpeechStopped(),
+            *echo(REPROMPT_LINE),
+        ],
+        hang=True,
+    )
+    session.wait_before = {5: stopped, 6: session.spoken(REPROMPT_LINE)}
+    orchestrator = make(session, settings, clock=clock, silence_seconds=SILENCE_REPROMPT_SECONDS)
+    call_ = Timed(orchestrator, FrontDesk(session))
+
+    with anyio.fail_after(WAIT):
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(call_)
+            await clock.advance(0)
+            await clock.advance(SILENCE_REPROMPT_SECONDS + 1)
+            assert session.said == []  # the caller is still talking
+            stopped.set()
+            await clock.advance(0)
+            await clock.advance(SILENCE_REPROMPT_SECONDS + 1)
+            assert session.said == [REPROMPT_LINE]  # once they stop, silence is timed
+            tg.cancel_scope.cancel()
+
+
+async def test_a_response_that_starts_while_the_caller_talks_does_not_end_their_turn(
+    settings: Settings,
+) -> None:
+    # A tool's result asks for a response; the caller starts talking before it starts.
+    clock = FakeClock()
+    stopped = anyio.Event()
+    tools = ScriptedTools({"check_availability": [ToolReply({"slots": []})]})
+    session = Script(
+        [
+            *echo(GREETING),
+            call("c1", "check_availability", AVAILABILITY),
+            SpeechStarted(),
+            ResponseStarted(),  # the response the result asked for
+            AudioOut(bytes(TENTH_OF_A_SECOND)),
+            AgentTranscript("Let me check."),
+            SpeechStopped(),
+        ],
+        hang=True,
+    )
+    session.wait_before = {0: session.spoken(GREETING), 8: stopped}
+    orchestrator = make(
+        session,
+        settings,
+        tools,
+        clock=clock,
+        greeting=GREETING,
+        silence_seconds=SILENCE_REPROMPT_SECONDS,
+    )
+    call_ = Timed(orchestrator, FrontDesk(session))
+
+    with anyio.fail_after(WAIT):
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(call_)
+            await clock.advance(0)
+            await clock.advance(SILENCE_REPROMPT_SECONDS + 1)
+            assert session.said == [GREETING]  # the caller is still talking
+            stopped.set()
+            await clock.advance(0)
+            await clock.advance(SILENCE_REPROMPT_SECONDS + 1)
+            assert session.said == [GREETING, REPROMPT_LINE]
+            tg.cancel_scope.cancel()
+
+
 async def test_no_re_prompt_while_the_agent_is_still_talking(settings: Settings) -> None:
     clock = FakeClock()
     long_reply = bytes(ONE_SECOND * 20)
-    session = Script([*caller_turn("Hi.", "x")[:3], AudioOut(long_reply)], hang=True)
+    session = Script([*caller_turn("Hi.", "x")[:4], AudioOut(long_reply)], hang=True)
     orchestrator = make(session, settings, clock=clock, silence_seconds=SILENCE_REPROMPT_SECONDS)
     call_ = Timed(orchestrator, FrontDesk(session))
 

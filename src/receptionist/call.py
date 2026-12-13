@@ -426,7 +426,7 @@ class CallOrchestrator:
         # What the silence watch follows: a response running or asked for, the caller
         # speaking, a tool call being answered, and a count of everything either side did.
         self._responding = False
-        self._caller_speaking = False
+        self._caller_speaking = False  # between `SpeechStarted` and `SpeechStopped` only
         self._answering = 0
         self._caller_turns = 0  # caller turns seen (speech starts and final transcripts)
         self._activity = 0
@@ -705,15 +705,16 @@ class CallOrchestrator:
             case SpeechStopped():
                 self._caller_speaking = False
             case ResponseStarted():
+                # Not the end of the caller's speech: a response can start while they talk.
                 self._responding = True
-                self._caller_speaking = False
                 self._muted = False
             case ResponseDone():
                 self._responding = False
             case UserTranscript(text=text, final=True):
                 # A turn may come as its transcript alone (typed input has no speech events).
+                # It does not end the caller's speech: a turn's transcript can arrive while
+                # the caller is already saying the next one. Only `SpeechStopped` ends it.
                 self._caller_turns += 1
-                self._caller_speaking = False
                 self._turn("caller", text)
             case UserTranscript():
                 pass  # partial: the final transcript follows
