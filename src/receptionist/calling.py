@@ -222,6 +222,9 @@ class ActiveCall:
     call_connection_id: str | None = None
     server_call_id: str | None = None
     recording: RecordingStatus = "off"
+    # `clock.monotonic()` when Call Automation answered; the time cap counts from it. None
+    # until then (a media connection that comes first counts from its own start).
+    answered_at: float | None = None
     bridged: bool = False
     over: bool = False  # hung up by us, or disconnected on ACS's side
     finished: bool = False  # a finish or abandon hook has been told
@@ -508,9 +511,10 @@ class Calling:
             self.calls.remove(active)
             await self._abandon(active, "never_connected")
             return
+        answered_at = active.answered_at = self.clock.monotonic()
         active.call_connection_id = answered.call_connection_id
         await self._connected(active, answered.server_call_id or call.server_call_id)
-        tasks.start_soon(self._watch, active, self.clock.monotonic())
+        tasks.start_soon(self._watch, active, answered_at)
         logger.info("Call %s answered (%s)", call_id, channel)
 
     async def _watch(self, active: ActiveCall, answered_at: float) -> None:
@@ -650,6 +654,7 @@ class Calling:
                 tools=self.tools,
                 clock=self.clock,
                 on_barge_in=line.stop_audio,
+                answered_at=active.answered_at,
                 greeting=greeting_line(
                     CLINIC_NAME, recorded=active.recording in ANNOUNCED_RECORDING
                 ),

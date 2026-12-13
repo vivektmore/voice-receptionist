@@ -44,7 +44,13 @@ from fakes.fake_acs import (
 from fakes.fake_clock import FakeClock
 from fakes.fake_voice_session import FakeVoiceSession
 from receptionist.acs import AcsTokenVerifier, RecordingReady
-from receptionist.call import CallRecord, HandoffOutcome, HandoffSummary, greeting_line
+from receptionist.call import (
+    TRANSFER_LINE,
+    CallRecord,
+    HandoffOutcome,
+    HandoffSummary,
+    greeting_line,
+)
 from receptionist.calling import BRIDGE_TIMEOUT_SECONDS, CallContext, Calling
 from receptionist.clinic import CLINIC_NAME
 from receptionist.config import Settings
@@ -657,6 +663,34 @@ def test_the_call_is_hung_up_only_after_the_agents_last_words_have_played(
         assert control(client.app).hang_ups == ["connection-1"]  # type: ignore[arg-type]
         with pytest.raises(WebSocketDisconnect):
             socket.receive_text()
+
+
+def test_the_time_limit_handoff_counts_from_answering_like_the_watchdog(
+    client: TestClient, calling_settings: Settings, keys: CallAutomationKeys, hooks: Hooks
+) -> None:
+    clock = fake_clock(client)
+    hooks.script = [SpeechStarted()]  # the caller keeps talking, so nobody is asked
+    hooks.hang = True  # whether they are still there
+    media, _ = connect_call(client, calling_settings, keys)
+    advance(client, clock, 10)  # the media connection opens 10 s after answering
+
+    with client.websocket_connect(media, headers=keys.header()) as socket:
+        socket.send_text(media_message(FRAME))
+        advance(client, clock, 249)  # 259 s after answering
+        [session] = hooks.sessions
+        assert TRANSFER_LINE not in session.said
+
+        advance(client, clock, 1)  # 260 s: the time-limit handoff, as the watchdog counts
+
+        assert session.said[-1] == TRANSFER_LINE
+        advance(client, clock, 40)  # the watchdog's cap, 300 s after answering
+        with pytest.raises(WebSocketDisconnect):
+            while True:
+                socket.receive_text()
+
+    [record] = hooks.finished
+    assert record.duration_seconds == 300  # counted from answering, as the watchdog does
+    assert record.handoff_reason == "time_limit"
 
 
 @pytest.mark.parametrize("broken_part", ["handoff-hook", "run-call"])

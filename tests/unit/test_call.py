@@ -193,6 +193,7 @@ def make(
     greeting: str | None = None,
     silence_seconds: float | None = None,
     on_barge_in: Callable[[], Awaitable[None]] | None = None,
+    answered_at: float | None = None,
 ) -> CallOrchestrator:
     """An orchestrator for a test. Without `greeting` it opens with no line, and without
     `silence_seconds` it never re-prompts, so a test sees only what it is about."""
@@ -206,6 +207,7 @@ def make(
         on_barge_in=on_barge_in,
         greeting=greeting,
         silence_seconds=silence_seconds,
+        answered_at=answered_at,
     )
 
 
@@ -500,6 +502,61 @@ async def test_call_hands_off_before_the_time_limit(settings: Settings) -> None:
     assert record.duration_seconds == 270
     assert (record.ended_at - record.started_at).total_seconds() == 270
     assert session.closed
+
+
+async def test_the_time_limit_counts_from_answering_not_from_the_media_connection(
+    settings: Settings,
+) -> None:
+    # The call was answered at 0 s and its media connected 12 s later: the handoff and the
+    # hard stop keep to the same instants as the watchdog, which counts from answering.
+    clock = FakeClock()
+    clock.jump(12)
+    session = Script([], hang=True)
+    desk = FrontDesk(session)
+    call_ = Timed(make(session, settings, clock=clock, answered_at=0.0), desk)
+
+    with anyio.fail_after(WAIT):
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(call_)
+            await clock.advance(247)  # 259 s after answering
+            assert session.said == []
+            await clock.advance(1)  # 260 s after answering
+            assert session.said == [TRANSFER_LINE]
+            await clock.advance(10)
+
+    [record] = call_.records
+    [summary] = desk.summaries
+    assert summary.reason == "time_limit"
+    assert record.outcome == "handed_off"
+    assert record.started_at == START  # when it was answered
+    assert record.duration_seconds == 270
+    assert (record.ended_at - record.started_at).total_seconds() == 270
+
+
+async def test_the_hard_stop_counts_from_answering(settings: Settings) -> None:
+    clock = FakeClock()
+    clock.jump(12)
+    session = Script([AudioOut(b"\x01\x00")], hang=True)
+    desk = FrontDesk(session)
+
+    async def stuck(pcm16: bytes) -> None:
+        await anyio.sleep_forever()
+
+    call_ = Timed(make(session, settings, clock=clock, answered_at=0.0), desk, speaker=stuck)
+
+    with anyio.fail_after(WAIT):
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(call_)
+            await clock.advance(248)
+            await clock.advance(10)
+            await clock.advance(29)  # 299 s after answering
+            assert call_.records == []
+            await clock.advance(1)
+
+    [record] = call_.records
+    assert record.outcome == "time_limit"
+    assert record.duration_seconds == 300
+    assert clock.monotonic() == 300
 
 
 class EarlyWakeClock(FakeClock):

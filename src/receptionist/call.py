@@ -13,7 +13,8 @@ speaks; the caller can talk over it like any agent audio.
   what is queued; audio of the interrupted response that arrives late is dropped too;
 - the clock: the time-limit handoff `HANDOFF_RING_SECONDS + 20` s before `MAX_CALL_SECONDS`
   (`config.time_limit_margin`: the ring, its grace and 15 s for two lines), and a hard stop
-  at it;
+  at it, both counted from when the call was answered, as the calling service's watchdog
+  counts, so a slow media connection does not eat into the margin;
 - the silence watch (below), unless it is turned off.
 
 Every `FunctionCall` gets a result, whatever happens (success, a domain error, invalid
@@ -53,7 +54,7 @@ import re
 import time
 from collections import Counter, deque
 from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from decimal import ROUND_HALF_UP, Decimal
 from typing import Any, Literal, Protocol
 
@@ -397,12 +398,17 @@ class CallOrchestrator:
         on_barge_in: Callable[[], Awaitable[None]] | None = None,
         greeting: str | None,
         silence_seconds: float | None = SILENCE_REPROMPT_SECONDS,
+        answered_at: float | None = None,
     ) -> None:
         """`on_barge_in` is called when the caller starts speaking over the agent, to drop
         agent audio the call line itself still holds. `greeting` is the line the call opens
         with (`greeting_line`; None: the call opens with none). `silence_seconds` is how long
         a silence lasts before the caller is asked whether they are still there (None: never
-        asked, and never hung up on for silence)."""
+        asked, and never hung up on for silence). `answered_at` is when the call was
+        answered, in `clock.monotonic()` time: the time cap, the duration and the transcript
+        times count from it, so the time-limit handoff keeps to the same instant as the
+        calling service's watchdog however long the media connection took (None: from
+        `run`)."""
         self._session = session
         self._greeting = greeting
         self._silence_seconds = silence_seconds
@@ -413,6 +419,7 @@ class CallOrchestrator:
         self._tools = tools
         self._clock: Clock = clock or SystemClock()
         self._ran = False
+        self._answered_at = answered_at
         self._started = 0.0
         # How the call stands. `_notify()` wakes whoever waits for a change.
         self._changed = anyio.Event()
@@ -479,8 +486,9 @@ class CallOrchestrator:
         if self._ran:
             raise RuntimeError("A CallOrchestrator runs one call only.")
         self._ran = True
-        started_at = self._clock.now()
-        self._started = self._clock.monotonic()
+        now = self._clock.monotonic()
+        self._started = now if self._answered_at is None else min(self._answered_at, now)
+        started_at = self._clock.now() - timedelta(seconds=now - self._started)
         logger.info("Call %s started (%s)", self._call_id, self._channel)
         failed = False
         hard_stopped = False
