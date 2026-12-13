@@ -16,7 +16,7 @@ a written summary when it should not carry on alone. Built on Azure.
   nobody answers, it takes a message and the front desk sees the missed call with its
   summary.
 - **Greets every caller** with the clinic's name, says it is a virtual assistant and, when
-  the call is recorded, that it is.
+  the call is being recorded, that it may be recorded.
 - **Lets the caller interrupt** mid-sentence: it stops talking and listens.
 - **Records every call** with its transcript and response latency (and its cost, when
   prices are set), on a calls page behind the owner's access key.

@@ -1,9 +1,9 @@
 """One call: the caller's audio, the voice session and the clinic tools, tied together.
 
 The call opens with a fixed greeting (`greeting_line`: the clinic's name, that the caller
-is talking to its virtual assistant and, when it is recorded, that the call is recorded),
-said as soon as the media connects, before the caller speaks; the caller can talk over it
-like any agent audio.
+is talking to its virtual assistant and, when a recording is under way or about to start,
+that the call may be recorded), said as soon as the media connects, before the caller
+speaks; the caller can talk over it like any agent audio.
 
 `CallOrchestrator.run` runs these tasks in one task group, plus the call's own course:
 - caller audio in: from the caller's connection to the voice session;
@@ -269,8 +269,9 @@ def call_cost(usage: TokenUsage, settings: Settings) -> Decimal | None:
 
 
 def greeting_line(clinic_name: str, *, recorded: bool) -> str:
-    """The line every call opens with; it says the call is recorded only when it is."""
-    recording = ", and this call is recorded" if recorded else ""
+    """The line every call opens with. `recorded`: a recording is started or about to start
+    (it can still fail, so the line says the call may be recorded, never that it is)."""
+    recording = ", and this call may be recorded" if recorded else ""
     return (
         f"Thanks for calling {clinic_name}. I'm the clinic's virtual assistant{recording}. "
         "How can I help you today?"

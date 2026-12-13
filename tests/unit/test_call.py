@@ -1513,14 +1513,14 @@ class SaidBeforeEvents(FakeVoiceSession):
             yield event
 
 
-def test_the_greeting_names_the_clinic_and_says_whether_the_call_is_recorded() -> None:
+def test_the_greeting_names_the_clinic_and_says_when_the_call_may_be_recorded() -> None:
     assert greeting_line("Swanvik Dental Studio", recorded=False) == (
         "Thanks for calling Swanvik Dental Studio. I'm the clinic's virtual assistant. "
         "How can I help you today?"
     )
     assert greeting_line("Swanvik Dental Studio", recorded=True) == (
         "Thanks for calling Swanvik Dental Studio. I'm the clinic's virtual assistant, and "
-        "this call is recorded. How can I help you today?"
+        "this call may be recorded. How can I help you today?"
     )
 
 

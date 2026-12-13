@@ -109,9 +109,9 @@ FINISH_TIMEOUT_SECONDS = 10.0
 # Whether the call is being recorded: "off" (no storage set), "pending" (until
 # `CallConnected`), "started", or "failed" (it was meant to be recorded and is not).
 type RecordingStatus = Literal["off", "pending", "started", "failed"]
-# The statuses under which the greeting tells the caller the call is recorded. A pending
+# The statuses under which the greeting tells the caller the call may be recorded. A pending
 # recording counts: it starts as the call connects, and if it then fails, the caller was
-# told of a recording that did not happen, never the other way round.
+# told it might be recorded, which stays true; never the other way round.
 ANNOUNCED_RECORDING: frozenset[RecordingStatus] = frozenset({"pending", "started"})
 
 

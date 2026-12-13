@@ -523,7 +523,7 @@ def test_the_media_socket_bridges_caller_and_agent_audio(
     }
     [session] = hooks.sessions
     assert session.audio_sent == [bytes(960), FRAME]  # the turn detector needs the silence
-    # The call opens with the greeting, which says the call is recorded, because it is.
+    # The call opens with the greeting, which says the call may be recorded, because it is.
     assert session.said == [greeting_line(CLINIC_NAME, recorded=True)]
     assert session.closed
     [record] = hooks.finished
