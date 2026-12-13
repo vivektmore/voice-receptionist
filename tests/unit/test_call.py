@@ -1801,6 +1801,82 @@ async def test_a_response_that_starts_while_the_caller_talks_does_not_end_their_
             tg.cancel_scope.cancel()
 
 
+class SlowSay(Script):
+    """A session whose `say` returns only once `returns` is set, so the line's own events
+    can be handled before the send that asked for them returns."""
+
+    def __init__(self, script: list[VoiceEvent], returns: anyio.Event) -> None:
+        super().__init__(script, hang=True)
+        self.returns = returns
+
+    async def say(self, text: str) -> None:
+        await super().say(text)
+        await self.returns.wait()
+
+
+async def test_a_line_that_ends_before_its_send_returns_is_not_still_running(
+    settings: Settings,
+) -> None:
+    clock = FakeClock()
+    heard = anyio.Event()
+    # The trailing event only marks that the greeting's transcript has been handled.
+    session = SlowSay([*echo(GREETING), SpeechStopped()], returns=heard)
+    session.wait_before = {0: session.spoken(GREETING)}
+    session.signal_before = {3: heard}
+    orchestrator = make(
+        session,
+        settings,
+        clock=clock,
+        greeting=GREETING,
+        silence_seconds=SILENCE_REPROMPT_SECONDS,
+    )
+    call_ = Timed(orchestrator, FrontDesk(session))
+
+    with anyio.fail_after(WAIT):
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(call_)
+            await clock.advance(0)
+            await clock.advance(SILENCE_REPROMPT_SECONDS + 1)
+            assert session.said == [GREETING, REPROMPT_LINE]
+            tg.cancel_scope.cancel()
+
+
+class CannotSay(Script):
+    """A session that cannot say any line; it notes each one it was asked to say."""
+
+    def __init__(self, script: list[VoiceEvent]) -> None:
+        super().__init__(script, hang=True)
+        self.tried: list[str] = []
+
+    async def say(self, text: str) -> None:
+        self.tried.append(text)
+        raise ConnectionError("the session is gone")
+
+
+async def test_a_line_that_cannot_be_said_does_not_keep_the_call_responding(
+    settings: Settings,
+) -> None:
+    clock = FakeClock()
+    session = CannotSay([])
+    orchestrator = make(
+        session,
+        settings,
+        clock=clock,
+        greeting=GREETING,
+        silence_seconds=SILENCE_REPROMPT_SECONDS,
+    )
+    call_ = Timed(orchestrator, FrontDesk(session))
+
+    with anyio.fail_after(WAIT):
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(call_)
+            await clock.advance(0)
+            await clock.advance(SILENCE_REPROMPT_SECONDS + 1)
+            # The greeting failed; the silence watch still runs and asks.
+            assert session.tried == [GREETING, REPROMPT_LINE]
+            tg.cancel_scope.cancel()
+
+
 async def test_no_re_prompt_while_the_agent_is_still_talking(settings: Settings) -> None:
     clock = FakeClock()
     long_reply = bytes(ONE_SECOND * 20)

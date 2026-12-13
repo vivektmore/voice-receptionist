@@ -911,13 +911,16 @@ class CallOrchestrator:
 
     async def _say(self, text: str) -> bool:
         """Have the agent say `text`, cutting off whatever it is saying; False if it cannot."""
+        # Set before sending: the line can start and finish before the send returns.
+        self._responding = True
+        self._notify()
         try:
             await self._session.say(text)
         except Exception as exc:
             logger.error("Call %s: a line could not be said: %s", self._call_id, type(exc).__name__)
+            self._responding = False
+            self._notify()
             return False
-        self._responding = True
-        self._notify()
         return True
 
     async def _speak(self, text: str) -> None:
