@@ -78,12 +78,12 @@ conversations are described in [evals/README.md](evals/README.md). To place a re
 
 ## Numbers
 
-Measured on 2026-12-12:
+Measured on 2026-12-13:
 
 | Measure | Value |
 |---|---|
-| Tests (`uv run pytest --cov`) | 615 passed |
-| Line and branch coverage | 99.66% (gate: 80%) |
+| Tests (`uv run pytest --cov`) | 675 passed |
+| Line and branch coverage | 99.58% (gate: 80%) |
 | Scripted conversations, offline (`uv run python evals/run.py --offline`) | 18 of 18 pass |
 
 The offline conversations check the call flow and the tools (tool order and results, the
