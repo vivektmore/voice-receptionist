@@ -15,14 +15,26 @@ Copy `.env.example` to `.env` and fill in:
 | `ACS_RESOURCE_ID` | The audience of Call Automation's tokens; see step 4. |
 | `VOICE_LIVE_ENDPOINT`, `VOICE_LIVE_API_KEY` | Your Azure AI Voice Live endpoint and key. |
 | `PUBLIC_BASE_URL` | The tunnel's https address, from step 2, such as `https://<tunnel-id>.devtunnels.ms`. |
-| `RECORDING_STORAGE_ACCOUNT_URL`, `RECORDING_CONTAINER` | Optional. A Blob Storage account, `https://<account>.blob.core.windows.net`, and a container in it (`recordings` by default). The app copies each recording there from Call Automation and signs in with `DefaultAzureCredential`: locally your `az login`, when deployed its managed identity. That identity needs the Storage Blob Data Contributor role on the container. Leave the account empty to record nothing. |
+| `RECORDING_STORAGE_ACCOUNT_URL`, `RECORDING_CONTAINER` | Optional. A Blob Storage account, `https://<account>.blob.core.windows.net`, and a container in it (`recordings` by default). The app copies each recording there from Call Automation and signs in with `DefaultAzureCredential`: when deployed its managed identity, locally your `az login`, which only an app run on your machine can use (see [Recordings](#recordings-when-running-locally)). That identity needs the Storage Blob Data Contributor role on the container. Leave the account empty to record nothing. |
 | `ACS_PHONE_NUMBER`, `ALLOWED_CALLER_NUMBERS` | Optional, for phone calls: the clinic number and the callers allowed to reach it, in E.164 form (`+12125550100`). An empty allow list lets no phone call through. |
 
 ## 2. Start the app and a public tunnel
 
+Start the database, create its tables, fill it with the synthetic clinic data, then start
+the app (after `uv sync --locked`, as in the README's quick start):
+
 ```sh
+docker compose up -d --wait db
+uv run --env-file .env alembic upgrade head
+uv run --env-file .env python scripts/seed.py
 docker compose up --build
 ```
+
+The migration and the seed run on your machine and reach the database at
+`localhost:5432`, the `DATABASE_URL` in `.env`; the app's container reaches the same
+database as `db`. Without them the first call fails, because the tables don't exist yet.
+The seed replaces every provider, patient and appointment, so run it once, and again only
+to start over.
 
 ACS must reach the app over HTTPS (Event Grid and the callbacks) and WSS (the media
 socket). A dev tunnel gives the local port a public address:
@@ -119,6 +131,21 @@ never sees where it is stored. A call whose media never connected shows as an er
 With `ACS_PHONE_NUMBER` and `ALLOWED_CALLER_NUMBERS` set, call the clinic number from an
 allowed phone: the receptionist answers. A call from any other number is rejected without
 being answered.
+
+## Recordings when running locally
+
+The app's container has no Azure CLI and no access to your `az login`, so with
+`RECORDING_STORAGE_ACCOUNT_URL` set, every copy fails there and the calls page shows the
+recording as "not stored". To keep recordings locally, sign in with `az login` and run the
+app on your machine instead of its container, with the database still in compose:
+
+```sh
+docker compose up -d --wait db
+uv run --env-file .env uvicorn receptionist.server:build_app --factory --port 8000
+```
+
+Otherwise leave `RECORDING_STORAGE_ACCOUNT_URL` empty locally: calls are then not
+recorded, and everything else works the same.
 
 ## One replica only
 
