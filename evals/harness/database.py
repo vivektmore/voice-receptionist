@@ -15,7 +15,7 @@ from typing import Any
 from alembic import command
 from alembic.config import Config
 from pydantic_settings import BaseSettings, SettingsConfigDict
-from sqlalchemy import Engine, create_engine, make_url, select, text
+from sqlalchemy import URL, Engine, create_engine, make_url, select, text
 from sqlalchemy.exc import ArgumentError
 
 from harness.scenario import Refs, ScenarioError, Setup
@@ -71,18 +71,25 @@ def refuse_app_database(database_url: str, app_url: str | None) -> None:
         )
 
 
+# Names for this machine's own server: a URL without a host also reaches it (by its socket).
+_THIS_MACHINE = frozenset({"", "localhost", "127.0.0.1", "::1", "[::1]"})
+
+
 def _same_database(first: str, second: str) -> bool:
-    """Same server, port, user and database, whatever the driver or password."""
+    """Same server, port, user and database, whatever the driver or password; every name
+    for this machine counts as the same server."""
     try:
         a, b = make_url(first), make_url(second)
     except ArgumentError:
         return first.strip() == second.strip()
-    return (a.host or "", a.port or 5432, a.username or "", a.database or "") == (
-        b.host or "",
-        b.port or 5432,
-        b.username or "",
-        b.database or "",
-    )
+    return _server(a) == _server(b)
+
+
+def _server(url: URL) -> tuple[str, int, str, str]:
+    host = (url.host or "").lower()
+    if host in _THIS_MACHINE:
+        host = "localhost"
+    return (host, url.port or 5432, url.username or "", url.database or "")
 
 
 @contextmanager

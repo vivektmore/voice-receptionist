@@ -265,6 +265,34 @@ def test_the_apps_own_database_is_refused(evals_url: str) -> None:
     assert "example.com" not in str(refused.value)  # no URL (it may hold a password)
 
 
+LOCAL_APP_URL = "postgresql+psycopg://receptionist:change-me@localhost:5432/receptionist"
+
+
+@pytest.mark.parametrize(
+    "evals_url",
+    [
+        "postgresql://receptionist:change-me@127.0.0.1/receptionist",
+        "postgresql+psycopg://receptionist:change-me@[::1]:5432/receptionist",
+        "postgresql+psycopg://receptionist:change-me@LOCALHOST:5432/receptionist",
+        "postgresql+psycopg://receptionist@/receptionist",  # by the local socket
+    ],
+)
+def test_the_apps_own_local_database_is_refused_under_any_name_for_this_machine(
+    evals_url: str,
+) -> None:
+    with pytest.raises(UnsafeDatabase):
+        refuse_app_database(evals_url, LOCAL_APP_URL)
+    with pytest.raises(UnsafeDatabase):
+        refuse_app_database(LOCAL_APP_URL, evals_url)
+
+
+def test_another_local_database_is_allowed() -> None:
+    refuse_app_database(
+        "postgresql+psycopg://receptionist:change-me@127.0.0.1:5432/receptionist_evals",
+        LOCAL_APP_URL,
+    )
+
+
 @pytest.mark.parametrize(
     "evals_url",
     [
