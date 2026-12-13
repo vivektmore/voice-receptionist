@@ -1,10 +1,12 @@
 """The media WebSocket of one call, bridged to a `CallOrchestrator`.
 
 ACS streams the caller's audio as JSON `AudioData` messages (PCM16, 24 kHz, mono, 20 ms
-each); silent and non-audio messages are skipped. Agent audio goes back the same way, and
-when the caller speaks over the agent a `StopAudio` message drops what the call line still
-holds. When the orchestrator is done, the call is hung up once the agent's last words have
-had time to play, unless the caller already left or the front desk has the call.
+each). Silent frames are passed on too, as 20 ms of zeros when they carry no audio, so the
+voice service's turn detection hears the silence that ends a turn; metadata and every other
+message are skipped. Agent audio goes back the same way, and when the caller speaks over the
+agent a `StopAudio` message drops what the call line still holds. When the orchestrator is
+done, the call is hung up once the agent's last words have had time to play, unless the
+caller already left or the front desk has the call.
 
 The page that placed a browser call can follow its transcript live: `TranscriptFeeds` hands
 each finished line to the page's feed, keyed by the caller's ACS identity.
