@@ -15,9 +15,9 @@ a written summary when it should not carry on alone. Built on Azure.
   person, a move or cancellation less than 24 hours ahead, a task that keeps failing, a
   service error, or a call near its 5-minute cap. If nobody answers, it takes a message and
   the front desk sees the missed call with its summary.
-- **Greets every caller** with the clinic's name, says it is a virtual assistant and, when
-  the call is being recorded, that it may be recorded.
-- **Lets the caller interrupt** mid-sentence: it stops talking and listens.
+- **Talks like a receptionist on the phone.** It greets every caller with the clinic's name,
+  says it is a virtual assistant and, when the call is being recorded, that it may be
+  recorded. When the caller interrupts mid-sentence, it stops talking and listens.
 - **Records every call** with its transcript and response latency (and its cost, when
   prices are set), on a calls page behind the owner's access key.
 
@@ -46,8 +46,7 @@ handoff rings the front desk page into the call; recordings are copied to Blob S
 ## Quick start
 
 ```sh
-git clone https://github.com/vivektmore/voice-receptionist.git && cd voice-receptionist
-uv sync --locked
+git clone https://github.com/vivektmore/voice-receptionist.git && cd voice-receptionist && uv sync --locked
 uv run pytest
 uv run python evals/run.py --offline
 ```
@@ -72,7 +71,7 @@ conversations are described in [evals/README.md](evals/README.md). To place a re
 | A move or cancellation less than 24 hours ahead | Refused by the booking rules; the agent tells the caller and hands the call to the front desk. |
 | The call's audio connection never opens | The app hangs up after 15 seconds and records the call as "never connected". |
 | A phone call from a number not on the allow list | Rejected without being answered. |
-| A forged incoming-call event, callback or media connection | Refused: each needs a secret for its purpose and call, and callbacks and media must carry Call Automation's signed token for this resource. |
+| A forged incoming-call event, callback or media connection | Refused: each needs a secret for its purpose (for callbacks and media, also for their call), and callbacks and media must carry Call Automation's signed token for this resource. |
 | A tool hits an unexpected error | The agent gets a generic message and the error is audited; logs never hold what the caller said. |
 | A recording event is delivered twice | The stored recording is kept; nothing is copied or overwritten again. |
 | Copying a recording fails or times out | The call is marked "not stored"; the call itself is unaffected, and a stored recording is never undone. |
@@ -145,6 +144,8 @@ Left out on purpose, to keep the scope to one clinic's receptionist:
   the load or the data justifies its cost.
 - Moving the telephony layer to a Teams-aligned path before ACS's standalone support ends in
   September 2028 (see ADR 0001).
+- Serving the ACS Calling SDK bundle from the app itself, pinned with Subresource Integrity,
+  instead of loading it from jsDelivr.
 
 ---
 
