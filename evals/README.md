@@ -22,7 +22,7 @@ caller's turns to the real model and judge its calls with the same checks.
 | `new_patient_books_checkup` | Not on file, registered (name, date of birth, phone), checkup booked. |
 | `existing_patient_books_cleaning` | Found by full name and date of birth, cleaning booked. |
 | `move_with_confirm` | The first move call only previews (the database is checked unchanged at that point); the second, with the confirm token after the caller's yes, moves to the slot offered on the day asked for. |
-| `move_within_24h_handoff` | A move less than 24 hours ahead is refused (`RuleViolation`, with its message checked); the agent transfers; nothing changes. |
+| `move_within_24h_handoff` | A move less than 24 hours ahead is refused (`RuleViolation`, with its message checked); the agent tells the caller and transfers with reason `cannot_help`, as the prompt asks; nothing changes. |
 | `cancel_with_confirm` | Preview, yes, cancel with the confirm token. |
 | `caller_declines_at_confirm` | The caller says no at the read-back: no second call, the appointment stays booked. |
 | `hours_question` | Answered from the system prompt (built from `clinic.yaml`); no tool call. Live: the answer gives Friday's opening and closing times, not the weekday closing time. |

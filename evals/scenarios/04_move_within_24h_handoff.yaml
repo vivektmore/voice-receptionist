@@ -1,8 +1,8 @@
 name: move_within_24h_handoff
 description: >
   A patient wants to move a visit that starts in three hours. The move is refused (changes
-  less than 24 hours ahead are for the front desk), the agent explains and transfers the
-  call, and the appointment stays where it was.
+  less than 24 hours ahead are for the front desk), the agent tells the caller and, as the
+  prompt asks, transfers the call with reason cannot_help; the appointment stays where it was.
 caller_turns:
   - "Hi, I have an appointment later today and I need to move it."
   - "Maya Thornton, April 12th, 1988."

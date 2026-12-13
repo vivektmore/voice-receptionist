@@ -12,9 +12,9 @@ a written summary when it should not carry on alone. Built on Azure.
 - **Answers only from the clinic's own facts.** Opening hours, accepted insurance plans and
   closures come from the clinic's configuration, never from the model's general knowledge.
 - **Hands over to the front desk with a summary** for a dental emergency, a request for a
-  person, a task that keeps failing, a service error, or a call near its 5-minute cap. If
-  nobody answers, it takes a message and the front desk sees the missed call with its
-  summary.
+  person, a move or cancellation less than 24 hours ahead, a task that keeps failing, a
+  service error, or a call near its 5-minute cap. If nobody answers, it takes a message and
+  the front desk sees the missed call with its summary.
 - **Greets every caller** with the clinic's name, says it is a virtual assistant and, when
   the call is being recorded, that it may be recorded.
 - **Lets the caller interrupt** mid-sentence: it stops talking and listens.
@@ -69,7 +69,7 @@ conversations are described in [evals/README.md](evals/README.md). To place a re
 | The caller hangs up while the front desk rings | The handoff is stored as missed with its summary. |
 | The caller says nothing | After 8 seconds of silence the agent asks "Are you still there?"; after another 8 it says goodbye and ends the call, recorded as "caller silent". The front desk is not rung. |
 | The caller says no, or is unsure, at a read-back | Nothing changes: a move or cancellation needs the confirm token from the read-back and a second call. |
-| A move or cancellation less than 24 hours ahead | Refused by the booking rules; the agent tells the caller. |
+| A move or cancellation less than 24 hours ahead | Refused by the booking rules; the agent tells the caller and hands the call to the front desk. |
 | The call's audio connection never opens | The app hangs up after 15 seconds and records the call as "never connected". |
 | A phone call from a number not on the allow list | Rejected without being answered. |
 | A forged incoming-call event, callback or media connection | Refused: each needs a secret for its purpose and call, and callbacks and media must carry Call Automation's signed token for this resource. |

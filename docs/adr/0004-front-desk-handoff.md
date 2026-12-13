@@ -4,7 +4,8 @@
 
 ## Context
 The agent hands a call to a person for a dental emergency, when the caller asks for a
-person, when the same tool fails twice, when the voice service fails, and shortly before the
+person, when a move or cancellation is refused because the appointment is less than 24 hours
+away, when the same tool fails twice, when the voice service fails, and shortly before the
 5-minute cap. The person is the clinic's front desk, played by a browser page with its own
 ACS identity. If nobody answers within 20 seconds, the caller must not be left in silence:
 the agent takes a message (name, callback number, reason), and the summary waits on the

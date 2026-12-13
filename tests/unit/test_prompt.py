@@ -106,6 +106,17 @@ def test_prompt_states_the_rules_the_tools_rely_on() -> None:
         assert phrase in prompt
 
 
+def test_prompt_hands_off_a_change_less_than_24_hours_ahead() -> None:
+    prompt = render_system_prompt(load_clinic(), today=TODAY)
+    section = prompt.split("# Moving or cancelling", 1)[1].split("\n# ", 1)[0]
+
+    rule = next(line for line in section.splitlines() if "less than 24 hours away" in line)
+    assert "move_appointment or cancel_appointment" in rule
+    assert "tell the caller" in rule
+    assert rule.index("tell the caller") < rule.index("transfer_to_front_desk")
+    assert "reason cannot_help" in rule
+
+
 def test_prompt_says_the_call_has_already_been_greeted() -> None:
     prompt = render_system_prompt(load_clinic(), today=TODAY)
 
