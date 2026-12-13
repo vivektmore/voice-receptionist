@@ -1,6 +1,6 @@
 name: move_within_24h_handoff
 description: >
-  A patient wants to move a visit that starts in five hours. The move is refused (changes
+  A patient wants to move a visit that starts in three hours. The move is refused (changes
   less than 24 hours ahead are for the front desk), the agent explains and transfers the
   call, and the appointment stays where it was.
 caller_turns:
@@ -12,7 +12,7 @@ setup:
   patients:
     maya: {full_name: Maya Thornton, date_of_birth: "1988-04-12", phone: "+1-212-555-0131"}
   appointments:
-    maya_soon: {patient: maya, type_code: checkup, hours_from_now: 5}
+    maya_soon: {patient: maya, type_code: checkup, hours_from_now: 3}
 script:
   - caller
   - agent: "Let me look that up. What's your full name and date of birth?"
@@ -45,5 +45,10 @@ expect:
     patients:
       maya:
         - {type_code: checkup, status: booked, starts_at: "${setup.maya_soon.starts_at}"}
+  results:
+    - tool: move_appointment
+      path: error
+      equals: "Appointments less than 24 hours away can only be changed by the front desk."
+  lines: [GREETING_LINE]
   handoff: cannot_help
   outcome: handed_off

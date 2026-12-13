@@ -36,10 +36,11 @@ expect:
   tools_called: [find_patient, check_availability, book_appointment, end_call]
   statuses: [found, ok, ok, ending]
   results:
-    - {tool: check_availability, path: slots.0.starts_at, not_on: "${day.3}"}
+    - {tool: check_availability, path: slots.0.starts_at, not_on_day: "${day.3}"}
   final_state:
     patients:
       maya:
-        - {type_code: cleaning, status: booked, starts_at: "${book_appointment.starts_at}"}
+        - {type_code: cleaning, status: booked, starts_at: "${check_availability.slots.0.starts_at}"}
+  lines: [GREETING_LINE]
   handoff: null
   outcome: completed

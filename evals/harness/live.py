@@ -10,10 +10,15 @@ text being sent to the agent's first audio. The model, its instructions, its too
 orchestrator and the clinic tools are the real ones, and each call is judged by the same
 checks as the offline run (only the offline-only audio checks are left out).
 
-A turn waits until the agent has answered the previous one and gone quiet; a turn spoken
-over the agent (`caller_interrupts`) goes as soon as the agent is speaking, cancelling its
-response. A scenario whose script needs something a live session cannot be made to do (a
-service error) is skipped, with the reason in the results.
+The call greets the caller first, so the first turn, like every later one, waits until the
+agent has spoken and gone quiet; a turn spoken over the agent (`caller_interrupts`) goes as
+soon as the agent is speaking, cancelling its response. Latency counts only audio of the
+response to the turn just sent, not late audio of one it cut off. The silence timer runs as
+on a real call. A scenario whose script needs something a live session cannot be made to do
+(a service error), or whose seeded visit would fall outside opening hours at the time of the
+run, is skipped, with the reason in the results; a scenario that raises or runs out of time
+is recorded as failed, so a paid run always writes its results file. Mid-call `state` steps
+are checked only offline.
 """
 
 import time
@@ -26,12 +31,19 @@ from pathlib import Path
 from typing import Any
 
 import anyio
+from pydantic import ValidationError
 from sqlalchemy import Engine
 
 from harness.checks import Observation, ObservedCall, check
-from harness.database import prepare
-from harness.scenario import ErrorStep, Refs, Scenario, ScenarioError
-from receptionist.call import CallOrchestrator, HandoffOutcome, HandoffSummary, clinic_tools
+from harness.database import OutsideHours, prepare
+from harness.scenario import GREETING_LINE, ErrorStep, Refs, Scenario, ScenarioError
+from receptionist.call import (
+    SILENCE_REPROMPT_SECONDS,
+    CallOrchestrator,
+    HandoffOutcome,
+    HandoffSummary,
+    clinic_tools,
+)
 from receptionist.call import percentile as nearest_rank
 from receptionist.config import Settings
 from receptionist.voice_session import (
@@ -40,6 +52,7 @@ from receptionist.voice_session import (
     AzureVoiceLiveSession,
     Connector,
     FunctionCall,
+    ResponseStarted,
     SpeechStarted,
     UserTranscript,
     VoiceEvent,
@@ -178,7 +191,12 @@ def _cell(text: str) -> str:
 
 class LiveTextSession(AzureVoiceLiveSession):
     """A Voice Live session that also takes the caller's turns as text, and notes what the
-    call did for the checks: function calls and results, lines said and turn latencies."""
+    call did for the checks: function calls and results, lines said and turn latencies.
+
+    `send_text` uses the session's private `_responses`, `_send` and `_start_response`, so
+    that a typed turn follows the same one-response-at-a-time bookkeeping as the call's own
+    requests; it must change with them.
+    """
 
     def __init__(self, settings: Settings, refs: Refs, *, connect: Connector | None = None) -> None:
         super().__init__(settings, connect=connect)
@@ -188,6 +206,7 @@ class LiveTextSession(AzureVoiceLiveSession):
         self.latencies_ms: list[int] = []
         self._injected: deque[VoiceEvent] = deque()
         self._sent_at: float | None = None
+        self._fresh = False  # the response to the turn just sent has started
         self._replied = False
         self._speaking = False
         self._last_event_at = time.monotonic()
@@ -197,13 +216,14 @@ class LiveTextSession(AzureVoiceLiveSession):
         if barge_in:
             self._injected.append(SpeechStarted())  # the call drops the agent's queued audio
         self._injected.append(UserTranscript(text, final=True))
+        # Reset before sending: the service may start the new response before a send returns.
+        self._fresh = self._replied = self._speaking = False
+        self._sent_at = time.monotonic()
         if self._responses.active:
             await self._send(response_cancel_event())
             self._responses.cancel_sent()
         await self._send(user_text_event(text))
         await self._start_response(response_create_event())
-        self._sent_at = time.monotonic()
-        self._replied = self._speaking = False
 
     async def events(self) -> AsyncIterator[VoiceEvent]:
         async for event in super().events():
@@ -239,31 +259,77 @@ class LiveTextSession(AzureVoiceLiveSession):
     def _note(self, event: VoiceEvent) -> None:
         self._last_event_at = time.monotonic()
         match event:
+            case ResponseStarted():
+                self._fresh = self._sent_at is not None
             case AudioOut():
-                if self._sent_at is not None:
+                # Audio (and a transcript) that comes after a turn is sent but before its
+                # response starts is the cut-off response's, arriving late: it is neither the
+                # turn's latency nor its answer.
+                if self._sent_at is not None and self._fresh:
                     self.latencies_ms.append(round((time.monotonic() - self._sent_at) * 1000))
                     self._sent_at = None
-                self._speaking = True
+                if self._current():
+                    self._speaking = True
             case AgentTranscript():
-                self._replied = True
+                if self._current():
+                    self._replied = True
             case FunctionCall(call_id=call_id, name=name, arguments=arguments):
                 self.calls.append(ObservedCall(call_id, name, arguments))
             case _:
                 pass
 
+    def _current(self) -> bool:
+        """Whether the agent's output now belongs to the latest turn (or to no turn yet)."""
+        return self._fresh or self._sent_at is None
 
-async def run_live(scenario: Scenario, engine: Engine, settings: Settings) -> LiveRow:
-    """Play one scenario through Voice Live and check it."""
+
+def live_settings(settings: Settings, overrides: dict[str, Any]) -> Settings:
+    """`settings` with a scenario's overrides, through the app's own validation (raises
+    `ValidationError` for a combination it refuses)."""
+    return Settings.model_validate({**settings.model_dump(), **overrides})
+
+
+async def run_live(
+    scenario: Scenario,
+    engine: Engine,
+    settings: Settings,
+    *,
+    connect: Connector | None = None,
+) -> LiveRow:
+    """Play one scenario through Voice Live and check it. Never raises (bar cancellation):
+    an error or a timeout is a failed row naming the error's type."""
+    try:
+        return await _run_live(scenario, engine, settings, connect)
+    except Exception as exc:
+        return LiveRow(scenario.name, passed=False, failures=[f"the run failed: {_kind(exc)}"])
+
+
+def _kind(exc: BaseException) -> str:
+    """The error's type (its message may hold personal data), seen through task groups."""
+    while isinstance(exc, BaseExceptionGroup) and len(exc.exceptions) == 1:
+        exc = exc.exceptions[0]
+    return "it ran out of time" if isinstance(exc, TimeoutError) else type(exc).__name__
+
+
+async def _run_live(
+    scenario: Scenario, engine: Engine, settings: Settings, connect: Connector | None
+) -> LiveRow:
     refs = Refs()
     plan = live_plan(scenario, refs)
     if plan.skip is not None:
         return LiveRow(scenario.name, passed=True, skipped=plan.skip)
     try:
+        settings = live_settings(settings, scenario.settings.model_dump(exclude_none=True))
+    except ValidationError as exc:
+        problems = "; ".join(f"{e['loc'][0]}: {e['msg']}" for e in exc.errors())
+        return LiveRow(scenario.name, passed=False, failures=[f"settings: {problems}"])
+    try:
         call_id = prepare(engine, scenario.setup, refs)
+    except OutsideHours as exc:
+        return LiveRow(scenario.name, passed=True, skipped=f"Not at this time of day: {exc}.")
     except ScenarioError as exc:
         return LiveRow(scenario.name, passed=False, failures=[f"setup: {exc}"])
-    settings = settings.model_copy(update=scenario.settings.model_dump(exclude_none=True))
-    session = LiveTextSession(settings, refs)
+    session = LiveTextSession(settings, refs, connect=connect)
     try:
         await session.open()
     except VoiceLiveUnavailable:
@@ -274,12 +340,12 @@ async def run_live(scenario: Scenario, engine: Engine, settings: Settings) -> Li
         call_id=call_id,
         channel="browser",
         tools=clinic_tools(engine, settings),
-        greeting=None,
-        silence_seconds=None,
+        greeting=GREETING_LINE,
     )
     hang_up = anyio.Event()
     finished = anyio.Event()
     records = []
+    rings = 0
 
     async def caller_line() -> AsyncIterator[bytes]:
         await hang_up.wait()  # turns go as text; the line only tells when the caller left
@@ -290,6 +356,8 @@ async def run_live(scenario: Scenario, engine: Engine, settings: Settings) -> Li
         pass
 
     async def front_desk(summary: HandoffSummary) -> HandoffOutcome:
+        nonlocal rings
+        rings += 1
         return scenario.front_desk
 
     async def call() -> None:
@@ -297,15 +365,16 @@ async def run_live(scenario: Scenario, engine: Engine, settings: Settings) -> Li
         finished.set()
 
     async def converse() -> None:
-        for index, turn in enumerate(plan.turns):
+        for turn in plan.turns:
             if turn.barge_in:
                 await session.agent_speaking()
-            elif index > 0:  # the agent speaks first only when spoken to
+            else:  # the first turn waits for the greeting
                 await session.agent_answered()
             if finished.is_set():
                 break
             await session.send_text(turn.text, barge_in=turn.barge_in)
-        end_wait = END_TIMEOUT_SECONDS if plan.turns else settings.max_call_seconds + 10.0
+        # A caller who never speaks is asked once, then the call ends: two silences.
+        end_wait = END_TIMEOUT_SECONDS + (0 if plan.turns else 2 * SILENCE_REPROMPT_SECONDS)
         with anyio.move_on_after(end_wait):
             await finished.wait()
         hang_up.set()
@@ -316,7 +385,12 @@ async def run_live(scenario: Scenario, engine: Engine, settings: Settings) -> Li
             task_group.start_soon(converse)
     record = records[0]
     observation = Observation(
-        call_id=call_id, record=record, calls=session.calls, said=session.said, refs=refs
+        call_id=call_id,
+        record=record,
+        calls=session.calls,
+        said=session.said,
+        refs=refs,
+        rings=rings,
     )
     failures = check(scenario, observation, engine)
     return LiveRow(

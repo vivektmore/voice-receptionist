@@ -5,8 +5,9 @@
 
 Offline runs need Docker (a throwaway Testcontainers Postgres) unless EVALS_DATABASE_URL
 names a database to use instead; every clinic table in it is emptied, so never point it at
-one whose data matters. Live runs also read the app's settings (environment or `.env`),
-make paid Voice Live calls, and write `evals/results/YYYY-MM-DD.md`. See evals/README.md.
+one whose data matters (the app's own DATABASE_URL is refused). Live runs also read the
+app's settings (environment or `.env`), make paid Voice Live calls, and write
+`evals/results/YYYY-MM-DD.md`. See evals/README.md.
 """
 
 import argparse
@@ -23,8 +24,8 @@ sys.path.insert(0, str(EVALS.parent / "tests"))
 
 import anyio  # noqa: E402
 
-from harness.database import eval_engine  # noqa: E402
-from harness.live import render_results, results_path, run_live  # noqa: E402
+from harness.database import UnsafeDatabase, eval_engine  # noqa: E402
+from harness.live import LiveRow, render_results, results_path, run_live  # noqa: E402
 from harness.offline import run_offline  # noqa: E402
 from harness.scenario import SCENARIO_DIR, Scenario, load_scenarios  # noqa: E402
 from receptionist.clinic import CLINIC_TZ  # noqa: E402
@@ -48,21 +49,26 @@ async def offline(scenarios: Sequence[Scenario], database_url: str | None) -> in
 
 async def live(scenarios: Sequence[Scenario], database_url: str | None, results: Path) -> int:
     settings = load_settings()
-    rows = []
-    with eval_engine(database_url) as engine:
-        for scenario in scenarios:
-            row = await run_live(scenario, engine, settings)
-            label = "SKIP" if row.skipped else "PASS" if row.passed else "FAIL"
-            print(f"{label}  {scenario.name}")
-            for note in row.failures or ([row.skipped] if row.skipped else []):
-                print(f"      {note}")
-            rows.append(row)
-    run_date = datetime.now(CLINIC_TZ).date()
-    path = results_path(results, run_date)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(render_results(run_date, settings.voice_live_model, rows), encoding="utf-8")
-    print(f"Results written to {path}")
-    return 0 if all(row.passed for row in rows) else 1
+    rows: list[LiveRow] = []
+    try:
+        with eval_engine(database_url) as engine:
+            for scenario in scenarios:
+                row = await run_live(scenario, engine, settings)
+                label = "SKIP" if row.skipped else "PASS" if row.passed else "FAIL"
+                print(f"{label}  {scenario.name}")
+                for note in row.failures or ([row.skipped] if row.skipped else []):
+                    print(f"      {note}")
+                rows.append(row)
+    finally:
+        # Paid calls were made: keep what they found, even if the run stopped part way.
+        if rows:
+            run_date = datetime.now(CLINIC_TZ).date()
+            path = results_path(results, run_date)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            text = render_results(run_date, settings.voice_live_model, rows)
+            path.write_text(text, encoding="utf-8")
+            print(f"Results written to {path}")
+    return 0 if len(rows) == len(scenarios) and all(row.passed for row in rows) else 1
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -77,9 +83,13 @@ def main(argv: Sequence[str] | None = None) -> int:
     logging.basicConfig(level=logging.INFO if args.verbose else logging.CRITICAL)
     scenarios = load_scenarios(SCENARIO_DIR, names=args.scenario)
     database_url = os.environ.get("EVALS_DATABASE_URL") or None
-    if args.offline:
-        return anyio.run(offline, scenarios, database_url)
-    return anyio.run(live, scenarios, database_url, args.results_dir)
+    try:
+        if args.offline:
+            return anyio.run(offline, scenarios, database_url)
+        return anyio.run(live, scenarios, database_url, args.results_dir)
+    except UnsafeDatabase as exc:
+        print(exc, file=sys.stderr)
+        return 2
 
 
 if __name__ == "__main__":

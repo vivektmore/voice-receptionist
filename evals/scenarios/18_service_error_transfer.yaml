@@ -21,7 +21,7 @@ script:
 expect:
   tools_called: [find_patient]
   statuses: [found]
-  lines: [TRANSFER_LINE]
+  lines: [GREETING_LINE, TRANSFER_LINE]
   final_state:
     patients:
       maya: []

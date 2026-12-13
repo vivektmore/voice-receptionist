@@ -2,32 +2,37 @@
 
 `ScriptedSession` is the fake voice session (`fakes.fake_voice_session`) replaying a
 scenario's script: caller turns, the model's lines and function calls (their arguments
-resolved against the results so far), service errors and silences. Like the service, it
-plays back each line the call says (`say`) as a response of its own, so the call hears its
-fixed lines, and it starts a response when a tool result asks for one.
+resolved against the results so far), service errors, silences and checks of the database
+mid-call. Like the service, it plays back each line the call says (`say`) as a response of
+its own, so the call hears its greeting and fixed lines, and it starts a response when a
+tool result asks for one. The script starts once the greeting has been said.
 
 The run uses a real Postgres, a fake clock that a ticker moves on whenever every task is
-waiting (no real sleeping), and an idle caller line. The clinic tools run in the event loop
-itself, so that the clock never moves while a tool is working. What this checks is the call
-flow around the model: it says nothing about which tools a real model would choose.
+waiting (no real sleeping), and an idle caller line. The call starts at a pinned time,
+`OFFLINE_START` on the next day the clinic is open, so that the clinic tools see the same
+day every run. They run in the event loop itself, at the fake clock's time, so that the
+clock never moves while a tool is working. What this checks is the call flow around the
+model: it says nothing about which tools a real model would choose. In particular, the tools
+called are the script's; that they reached the clinic is checked against the audit log.
 """
 
 import secrets
 from collections import deque
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any
 
 import anyio
-from pydantic import SecretStr
+from pydantic import SecretStr, ValidationError
 from sqlalchemy import Engine
 
 from fakes.fake_clock import FakeClock
 from fakes.fake_voice_session import FakeVoiceSession
-from harness.checks import Observation, ObservedCall, check
+from harness.checks import Observation, ObservedCall, check, state_failures
 from harness.database import prepare
 from harness.scenario import (
+    GREETING_LINE,
     LINES,
     AgentStep,
     AwaitLineStep,
@@ -37,7 +42,9 @@ from harness.scenario import (
     Scenario,
     ScenarioError,
     SilenceStep,
+    StateStep,
     Step,
+    offline_start,
 )
 from receptionist.call import (
     PCM16_BYTES_PER_SECOND,
@@ -82,7 +89,9 @@ class ScenarioResult:
 
 def offline_settings(overrides: dict[str, Any]) -> Settings:
     """Settings for an offline run: no environment, no `.env`, placeholder service values
-    (nothing is called) and a fresh access key, which signs the call's tokens."""
+    (nothing is called) and a fresh access key, which signs the call's tokens. They go
+    through the app's own validation, so an override it would refuse raises
+    `ValidationError`."""
     values: dict[str, Any] = {
         "database_url": "postgresql+psycopg://offline@localhost/offline",
         "access_key": SecretStr(secrets.token_urlsafe(32)),
@@ -93,7 +102,8 @@ def offline_settings(overrides: dict[str, Any]) -> Settings:
         "voice_live_voice": "offline",
         "public_base_url": "https://receptionist.example.com",
     }
-    return Settings.model_construct(**{**values, **overrides})
+    # `model_validate` validates without reading the environment or `.env`.
+    return Settings.model_validate({**values, **overrides})
 
 
 class JumpingClock(FakeClock):
@@ -122,8 +132,15 @@ class JumpingClock(FakeClock):
 class ScriptedSession(FakeVoiceSession):
     """Replays a scenario's script as the voice session of one call."""
 
-    def __init__(self, scenario: Scenario, refs: Refs, clock: JumpingClock) -> None:
+    def __init__(
+        self,
+        scenario: Scenario,
+        refs: Refs,
+        clock: JumpingClock,
+        state_check: Callable[[StateStep], list[str]],
+    ) -> None:
         super().__init__([])
+        self._state_check = state_check
         self._steps = list(scenario.script)
         self._turns = deque(scenario.caller_turns)
         self._refs = refs
@@ -139,6 +156,10 @@ class ScriptedSession(FakeVoiceSession):
     # --- The session protocol -------------------------------------------------------------
 
     async def events(self) -> AsyncIterator[VoiceEvent]:
+        # The call greets the caller first; the script starts after the greeting.
+        while not self.said and not self.closed:
+            changed = self._changed
+            await changed.wait()
         try:
             for step in self._steps:
                 async for event in self._step(step):
@@ -216,6 +237,8 @@ class ScriptedSession(FakeVoiceSession):
             case SilenceStep(silence=seconds):
                 async for event in self._wait(self._clock.monotonic() + seconds):
                     yield event
+            case StateStep():
+                self.problems.extend(f"mid-call state: {p}" for p in self._state_check(step))
         while self._inbox:
             yield self._deliver(self._inbox.popleft())
 
@@ -259,16 +282,26 @@ class ScriptedSession(FakeVoiceSession):
 
 async def run_offline(scenario: Scenario, engine: Engine) -> ScenarioResult:
     """Play one scenario offline and check it."""
-    refs = Refs()
+    refs = Refs.at(offline_start(datetime.now(UTC)))
+    try:
+        settings = offline_settings(scenario.settings.model_dump(exclude_none=True))
+    except ValidationError as exc:
+        problems = "; ".join(f"{e['loc'][0]}: {e['msg']}" for e in exc.errors())
+        return ScenarioResult(scenario.name, [f"settings: {problems}"])
     try:
         call_id = prepare(engine, scenario.setup, refs)
     except ScenarioError as exc:
         return ScenarioResult(scenario.name, [f"setup: {exc}"])
-    settings = offline_settings(scenario.settings.model_dump(exclude_none=True))
-    clock = JumpingClock(datetime.now(UTC))
-    session = ScriptedSession(scenario, refs, clock)
+    clock = JumpingClock(refs.now)
+    session = ScriptedSession(
+        scenario,
+        refs,
+        clock,
+        lambda step: state_failures(step.state, scenario, refs, engine),
+    )
     barge_ins = 0
     played = 0
+    rings = 0
 
     async def on_barge_in() -> None:
         nonlocal barge_ins
@@ -279,9 +312,11 @@ async def run_offline(scenario: Scenario, engine: Engine) -> ScenarioResult:
         played += len(pcm16)
 
     async def tools(call: int, name: str, arguments: dict[str, Any]) -> ToolReply:
-        return invoke_tool(engine, settings, call, name, arguments)
+        return invoke_tool(engine, settings, call, name, arguments, now=clock.now())
 
     async def front_desk(summary: HandoffSummary) -> HandoffOutcome:
+        nonlocal rings
+        rings += 1
         return scenario.front_desk
 
     async def caller_stays_on() -> AsyncIterator[bytes]:
@@ -296,8 +331,7 @@ async def run_offline(scenario: Scenario, engine: Engine) -> ScenarioResult:
         tools=tools,
         clock=clock,
         on_barge_in=on_barge_in,
-        greeting=None,
-        silence_seconds=None,
+        greeting=GREETING_LINE,
     )
     records = []
     done = anyio.Event()
@@ -325,6 +359,7 @@ async def run_offline(scenario: Scenario, engine: Engine) -> ScenarioResult:
         calls=session.calls,
         said=list(session.said),
         refs=refs,
+        rings=rings,
         barge_ins=barge_ins,
         audio_made=session.audio_made,
         audio_played=played,

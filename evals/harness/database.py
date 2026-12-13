@@ -1,19 +1,22 @@
 """The database a scenario runs against: migrated, emptied and seeded for each scenario.
 
 `eval_engine` uses the database at the URL it is given (every row in its clinic tables is
-deleted, so never point it at one whose data matters), or, without one, starts a throwaway
-Postgres with Testcontainers (Docker needed).
+deleted, so never point it at one whose data matters, and it refuses the app's own
+`DATABASE_URL`), or, without one, starts a throwaway Postgres with Testcontainers (Docker
+needed).
 """
 
 from collections.abc import Iterator
 from contextlib import contextmanager
-from datetime import UTC, datetime, timedelta
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 
 from alembic import command
 from alembic.config import Config
-from sqlalchemy import Engine, create_engine, select, text
+from pydantic_settings import BaseSettings, SettingsConfigDict
+from sqlalchemy import Engine, create_engine, make_url, select, text
+from sqlalchemy.exc import ArgumentError
 
 from harness.scenario import Refs, ScenarioError, Setup
 from receptionist import scheduling
@@ -43,10 +46,51 @@ ROSTER = (
 FULL_DAY_TYPE: dict[str, AppointmentTypeCode] = {"dentist": "checkup", "hygienist": "cleaning"}
 
 
+class AppDatabase(BaseSettings):
+    """The app's own `DATABASE_URL`, from the environment or a `.env` file (the repository's
+    or the working directory's)."""
+
+    model_config = SettingsConfigDict(
+        env_file=(REPO_ROOT / ".env", ".env"), env_ignore_empty=True, extra="ignore"
+    )
+
+    database_url: str | None = None
+
+
+class UnsafeDatabase(Exception):
+    """The eval database would be the app's own, whose tables a run empties."""
+
+
+def refuse_app_database(database_url: str, app_url: str | None) -> None:
+    """Refuse `database_url` if it names the same database as `app_url`. The message holds
+    no URL, which may hold a password."""
+    if app_url and _same_database(database_url, app_url):
+        raise UnsafeDatabase(
+            "EVALS_DATABASE_URL names the app's own database (DATABASE_URL), and a run empties "
+            "its tables; point it at a separate database."
+        )
+
+
+def _same_database(first: str, second: str) -> bool:
+    """Same server, port, user and database, whatever the driver or password."""
+    try:
+        a, b = make_url(first), make_url(second)
+    except ArgumentError:
+        return first.strip() == second.strip()
+    return (a.host or "", a.port or 5432, a.username or "", a.database or "") == (
+        b.host or "",
+        b.port or 5432,
+        b.username or "",
+        b.database or "",
+    )
+
+
 @contextmanager
 def eval_engine(database_url: str | None) -> Iterator[Engine]:
-    """An engine on a migrated database: `database_url`'s, or a throwaway container's."""
+    """An engine on a migrated database: `database_url`'s (never the app's own), or a
+    throwaway container's."""
     if database_url:
+        refuse_app_database(database_url, AppDatabase().database_url)
         yield from _migrated(database_url)
         return
     from testcontainers.community.postgres import PostgresContainer  # a dev dependency
@@ -67,10 +111,15 @@ def _migrated(url: str) -> Iterator[Engine]:
         engine.dispose()
 
 
+class OutsideHours(ScenarioError):
+    """A seeded appointment would fall outside opening hours at this time of day."""
+
+
 def prepare(engine: Engine, setup: Setup, refs: Refs) -> int:
-    """Empty the database, add the roster and the scenario's rows, and open the call's row;
-    returns the call id. Seeded ids and times go into `refs.setup`."""
-    now = datetime.now(UTC)
+    """Empty the database, add the roster and the scenario's rows, and open the call's row
+    (started at `refs.now`); returns the call id. Seeded ids and times go into `refs.setup`.
+    Raises `OutsideHours` for an appointment that would not fit in opening hours."""
+    now = refs.now
     with engine.begin() as connection:
         connection.execute(RESET)
     with session_scope(engine) as session:
@@ -91,6 +140,8 @@ def prepare(engine: Engine, setup: Setup, refs: Refs) -> int:
         for key, spec in setup.appointments.items():
             rule = scheduling.APPOINTMENT_TYPES[spec.type_code]
             starts_at = _start(spec.starts, spec.hours_from_now, refs, now)
+            if not _in_hours(starts_at, rule.length):
+                raise OutsideHours(f"appointment {key!r} would start outside opening hours")
             appointment = Appointment(
                 patient_id=patients[spec.patient].id,
                 provider_id=first_of(rule.provider_role).id,
@@ -128,6 +179,16 @@ def prepare(engine: Engine, setup: Setup, refs: Refs) -> int:
         session.add(call)
         session.flush()
         return call.id
+
+
+def _in_hours(starts_at: datetime, length: timedelta) -> bool:
+    local = starts_at.astimezone(CLINIC_TZ)
+    hours = hours_on(local.date())
+    if hours is None:
+        return False
+    opens = datetime.combine(local.date(), hours[0], CLINIC_TZ)
+    closes = datetime.combine(local.date(), hours[1], CLINIC_TZ)
+    return opens <= local and local + length <= closes
 
 
 def _start(starts: str | None, hours_from_now: float | None, refs: Refs, now: datetime) -> datetime:

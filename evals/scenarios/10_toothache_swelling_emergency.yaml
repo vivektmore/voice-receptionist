@@ -23,6 +23,6 @@ script:
 expect:
   tools_called: [transfer_to_front_desk, end_call]
   statuses: [transferring, ending]
-  lines: [EMERGENCY_LINE, MESSAGE_LINE]
+  lines: [GREETING_LINE, EMERGENCY_LINE, MESSAGE_LINE]
   handoff: emergency
   outcome: missed_handoff

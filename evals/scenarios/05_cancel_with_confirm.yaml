@@ -44,5 +44,6 @@ expect:
     patients:
       maya:
         - {type_code: cleaning, status: cancelled, starts_at: "${setup.maya_cleaning.starts_at}"}
+  lines: [GREETING_LINE]
   handoff: null
   outcome: completed

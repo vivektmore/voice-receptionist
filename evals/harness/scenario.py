@@ -5,11 +5,16 @@ A scenario is one YAML file in `evals/scenarios`. Its parts:
 - `script`: the agent side for the offline run, in order: `caller` (the next caller turn),
   `caller_interrupts` (the next caller turn, spoken over the agent), `agent` (a line the
   model speaks), `call` (a function call the model makes), `await_line` (wait until the
-  call says one of its fixed lines), `error` (the voice service reports an error) and
-  `silence` (seconds in which nobody speaks);
+  call says one of its fixed lines), `error` (the voice service reports an error),
+  `silence` (seconds in which nobody speaks) and `state` (the database as it must be at
+  that point of the call);
 - `setup`: the synthetic patients and appointments in the database before the call;
 - `expect`: the agent's tool calls in order and how each ended, the final database state,
   the handoff reason, the call's outcome and the fixed lines the call said.
+
+A scenario runs at a moment `Refs.now`: the offline run pins it to 9:00 AM on the next
+day the clinic is open, so a scenario plays the same whatever the day; the live run uses
+the current time.
 
 Strings may hold references, resolved when they are used: `${day.N}` (the Nth day the
 clinic is open after today, YYYY-MM-DD), `${date.+N}` (today plus N days), `${setup.KEY.FIELD}`
@@ -23,26 +28,49 @@ referenced value's own type.
 import re
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
-from datetime import date, datetime, timedelta
+from datetime import UTC, date, datetime, time, timedelta
 from pathlib import Path
 from typing import Any, Literal
 
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-from receptionist.call import CLOSING_LINE, EMERGENCY_LINE, MESSAGE_LINE, TRANSFER_LINE
-from receptionist.clinic import CLINIC_TZ, hours_on
+from receptionist.call import (
+    CLOSING_LINE,
+    EMERGENCY_LINE,
+    MESSAGE_LINE,
+    REPROMPT_LINE,
+    SILENCE_CLOSING_LINE,
+    TRANSFER_LINE,
+    greeting_line,
+)
+from receptionist.clinic import CLINIC_NAME, CLINIC_TZ, hours_on
 from receptionist.db import AppointmentStatus, AppointmentTypeCode, CallOutcome, ProviderRole
 
 SCENARIO_DIR = Path(__file__).resolve().parents[1] / "scenarios"
 
-type LineName = Literal["TRANSFER_LINE", "EMERGENCY_LINE", "MESSAGE_LINE", "CLOSING_LINE"]
+# Scenario calls are not recorded, so the greeting does not say they are.
+GREETING_LINE = greeting_line(CLINIC_NAME, recorded=False)
+type LineName = Literal[
+    "GREETING_LINE",
+    "TRANSFER_LINE",
+    "EMERGENCY_LINE",
+    "MESSAGE_LINE",
+    "CLOSING_LINE",
+    "REPROMPT_LINE",
+    "SILENCE_CLOSING_LINE",
+]
 LINES: dict[LineName, str] = {
+    "GREETING_LINE": GREETING_LINE,
     "TRANSFER_LINE": TRANSFER_LINE,
     "EMERGENCY_LINE": EMERGENCY_LINE,
     "MESSAGE_LINE": MESSAGE_LINE,
     "CLOSING_LINE": CLOSING_LINE,
+    "REPROMPT_LINE": REPROMPT_LINE,
+    "SILENCE_CLOSING_LINE": SILENCE_CLOSING_LINE,
 }
+# When an offline run's call starts: this time on the next day the clinic is open.
+OFFLINE_START = time(9, 0)
 type HandoffName = Literal[
     "emergency",
     "asked_for_person",
@@ -98,10 +126,6 @@ class SilenceStep(_Spec):
     """Nobody speaks for this many seconds."""
 
     silence: float = Field(gt=0)
-
-
-type CallerStep = Literal["caller", "caller_interrupts"]
-type Step = CallerStep | AgentStep | CallStep | AwaitLineStep | ErrorStep | SilenceStep
 
 
 # --- Setup --------------------------------------------------------------------------------
@@ -173,22 +197,34 @@ class FinalState(_Spec):
     patients: dict[str, list[AppointmentExpect]] = {}
 
 
+class StateStep(_Spec):
+    """The database must be in this state at this point of the call (offline only)."""
+
+    state: FinalState
+
+
+type CallerStep = Literal["caller", "caller_interrupts"]
+type Step = CallerStep | AgentStep | CallStep | AwaitLineStep | ErrorStep | SilenceStep | StateStep
+
+
 class ResultCheck(_Spec):
     """A field of the `nth` result of `tool` (0-based, -1 for the last): equal to `equals`,
-    `empty`, or a time not on the day `not_on`."""
+    `empty`, a time on the day `on_day`, or a time not on the day `not_on_day`. (Not `on`:
+    YAML reads a bare `on` as true.)"""
 
     tool: str
     nth: int = -1
     path: str
     equals: Any = None
     empty: bool | None = None
-    not_on: str | None = None
+    on_day: str | None = None
+    not_on_day: str | None = None
 
     @model_validator(mode="after")
     def _one_check(self) -> "ResultCheck":
-        given = [self.equals is not None, self.empty is not None, self.not_on is not None]
-        if sum(given) != 1:
-            raise ValueError("give exactly one of equals, empty and not_on")
+        given = [self.equals, self.empty, self.on_day, self.not_on_day]
+        if sum(value is not None for value in given) != 1:
+            raise ValueError("give exactly one of equals, empty, on_day and not_on_day")
         return self
 
 
@@ -204,7 +240,9 @@ class Expect(_Spec):
     outcome: CallOutcome
     lines: list[LineName] = []
     barge_in: bool = False
-    agent_mentions: list[str] = []
+    # Each entry must be said; an entry that is a list is met by any one of its phrases.
+    agent_mentions: list[str | list[str]] = []
+    agent_omits: list[str] = []
     prompt_mentions: list[str] = []
     prompt_omits: list[str] = []
     results: list[ResultCheck] = []
@@ -223,6 +261,8 @@ class LiveOptions(_Spec):
 
 
 class SettingsOverrides(_Spec):
+    """Settings a scenario changes; the result must still pass the app's own validation."""
+
     max_call_seconds: int | None = None
 
 
@@ -283,14 +323,28 @@ def spoken_date(day: date) -> str:
     return f"{day:%A, %B} {day.day}"
 
 
+def offline_start(now: datetime) -> datetime:
+    """When an offline run's call starts: `OFFLINE_START` on the next day after `now` that
+    the clinic is open (clinic time)."""
+    day = open_day(now.astimezone(CLINIC_TZ).date(), 1)
+    return datetime.combine(day, OFFLINE_START, CLINIC_TZ).astimezone(UTC)
+
+
 @dataclass
 class Refs:
-    """What references resolve against: today (clinic time), the seeded rows and the call's
-    tool results so far, as (tool name, result) pairs in order."""
+    """What references resolve against: the moment the call starts (`now`) and its date in
+    clinic time (`today`), the seeded rows and the call's tool results so far, as (tool
+    name, result) pairs in order."""
 
     today: date = field(default_factory=lambda: datetime.now(CLINIC_TZ).date())
     setup: dict[str, dict[str, Any]] = field(default_factory=dict)
     results: list[tuple[str, dict[str, Any]]] = field(default_factory=list)
+    now: datetime = field(default_factory=lambda: datetime.now(UTC))
+
+    @classmethod
+    def at(cls, now: datetime) -> "Refs":
+        """References for a call that starts at `now`."""
+        return cls(today=now.astimezone(CLINIC_TZ).date(), now=now)
 
     def resolve(self, value: Any) -> Any:
         """`value` with every reference in it resolved (dicts and lists too)."""

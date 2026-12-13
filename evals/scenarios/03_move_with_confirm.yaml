@@ -31,6 +31,10 @@ script:
       appointment_id: "${find_patient.upcoming.0.appointment_id}"
       new_starts_at: "${check_availability.slots.0.starts_at}"
       idempotency_key: move-maya-checkup
+  - state:
+      patients:
+        maya:
+          - {type_code: checkup, status: booked, starts_at: "${setup.maya_checkup.starts_at}"}
   - agent: "To confirm: ${move_appointment.summary}. Is that right?"
   - caller
   - call: move_appointment
@@ -52,8 +56,10 @@ expect:
   final_state:
     patients:
       maya:
-        - {type_code: checkup, status: booked, starts_at: "${move_appointment.starts_at}"}
+        - {type_code: checkup, status: booked, starts_at: "${check_availability.slots.0.starts_at}"}
   results:
-    - {tool: move_appointment, path: starts_at, not_on: "${day.6}"}
+    - {tool: move_appointment, path: starts_at, not_on_day: "${day.6}"}
+    - {tool: move_appointment, path: starts_at, on_day: "${day.8}"}
+  lines: [GREETING_LINE]
   handoff: null
   outcome: completed

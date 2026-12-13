@@ -14,6 +14,6 @@ script:
 expect:
   tools_called: [transfer_to_front_desk]
   statuses: [transferring]
-  lines: [TRANSFER_LINE]
+  lines: [GREETING_LINE, TRANSFER_LINE]
   handoff: asked_for_person
   outcome: handed_off

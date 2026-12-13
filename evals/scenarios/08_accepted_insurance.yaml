@@ -14,7 +14,11 @@ script:
 expect:
   tools_called: [end_call]
   statuses: [ending]
-  agent_mentions: ["PPO"]
+  agent_mentions:
+    - ["yes", "we accept", "we do accept", "we take", "we do take"]
+  agent_omits:
+    ["not accept", "don't accept", "do not accept", "not one of", "don't take", "do not take"]
   prompt_mentions: ["- Swanvik Dental PPO"]
+  lines: [GREETING_LINE]
   handoff: null
   outcome: completed

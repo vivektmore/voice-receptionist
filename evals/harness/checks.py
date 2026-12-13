@@ -4,6 +4,7 @@ A check never stops at the first problem: it returns every failure it finds, eac
 line that says what was expected and what happened.
 """
 
+import re
 from collections import deque
 from dataclasses import dataclass, field
 from datetime import date, datetime
@@ -12,7 +13,7 @@ from typing import Any
 from sqlalchemy import Engine
 
 from harness.database import appointments_of, audit_statuses, patient_ids
-from harness.scenario import LINES, LineName, Refs, Scenario, ScenarioError, dig
+from harness.scenario import LINES, FinalState, LineName, Refs, Scenario, ScenarioError, dig
 from receptionist.call import TAKE_A_MESSAGE, TRANSFERRING, CallRecord
 from receptionist.clinic import CLINIC_TZ, load_clinic
 from receptionist.prompts import render_system_prompt
@@ -41,6 +42,7 @@ class Observation:
     calls: list[ObservedCall]
     said: list[str]
     refs: Refs
+    rings: int = 0  # times the front desk was rung
     barge_ins: int | None = None
     audio_made: int | None = None
     audio_played: int | None = None
@@ -62,19 +64,24 @@ def check(scenario: Scenario, seen: Observation, engine: Engine) -> list[str]:
         failures.append(f"tool statuses: expected {expect.statuses}, got {statuses}")
     if seen.record.handoff_reason != expect.handoff:
         failures.append(f"handoff: expected {expect.handoff}, got {seen.record.handoff_reason}")
+    rings = 1 if expect.handoff is not None else 0
+    if seen.rings != rings:
+        failures.append(f"front desk rung: expected {rings} times, got {seen.rings}")
     if seen.record.outcome != expect.outcome:
         failures.append(f"outcome: expected {expect.outcome}, got {seen.record.outcome}")
     lines = said_lines(seen.said)
     if lines != expect.lines:
         failures.append(f"fixed lines: expected {expect.lines}, got {lines}")
-    failures.extend(_final_state(scenario, seen.refs, engine))
+    failures.extend(state_failures(expect.final_state, scenario, seen.refs, engine))
     failures.extend(_results(scenario, seen.refs))
-    agent_words = " ".join(
-        turn.text for turn in seen.record.transcript if turn.speaker == "agent"
-    ).casefold()
-    for phrase in expect.agent_mentions:
-        if phrase.casefold() not in agent_words:
-            failures.append(f"the agent never said {phrase!r}")
+    agent_words = " ".join(turn.text for turn in seen.record.transcript if turn.speaker == "agent")
+    for wanted in expect.agent_mentions:
+        phrases = [wanted] if isinstance(wanted, str) else wanted
+        if not any(said_phrase(phrase, agent_words) for phrase in phrases):
+            failures.append(f"the agent never said {_any_of(phrases)}")
+    for phrase in expect.agent_omits:
+        if said_phrase(phrase, agent_words):
+            failures.append(f"the agent said {phrase!r}")
     prompt = render_system_prompt(load_clinic(), seen.refs.today)
     failures.extend(f"the prompt lacks {p!r}" for p in expect.prompt_mentions if p not in prompt)
     failures.extend(f"the prompt holds {p!r}" for p in expect.prompt_omits if p in prompt)
@@ -82,6 +89,17 @@ def check(scenario: Scenario, seen: Observation, engine: Engine) -> list[str]:
     if seen.conflicts:
         failures.append(f"responses asked for while one was running: {seen.conflicts}")
     return failures
+
+
+def said_phrase(phrase: str, words: str) -> bool:
+    """`phrase` is in `words` as whole words, ignoring case and the apostrophe's form:
+    "2 PM" is not in "12 PM", and "don't" matches a curly apostrophe too."""
+    pattern = rf"(?<!\w){re.escape(_plain(phrase))}(?!\w)"
+    return re.search(pattern, _plain(words)) is not None
+
+
+def _plain(text: str) -> str:
+    return text.replace("\u2019", "'").casefold()
 
 
 def said_lines(said: list[str]) -> list[LineName | str]:
@@ -122,8 +140,12 @@ def _statuses(seen: Observation, engine: Engine) -> tuple[list[str], str | None]
     return statuses, problem
 
 
-def _final_state(scenario: Scenario, refs: Refs, engine: Engine) -> list[str]:
-    final = scenario.expect.final_state
+def _any_of(phrases: list[str]) -> str:
+    return repr(phrases[0]) if len(phrases) == 1 else f"any of {phrases!r}"
+
+
+def state_failures(final: FinalState, scenario: Scenario, refs: Refs, engine: Engine) -> list[str]:
+    """Every way the database differs from `final`."""
     failures = []
     if final.patient_count is not None:
         count = len(patient_ids(engine))
@@ -174,8 +196,12 @@ def _results(scenario: Scenario, refs: Refs) -> list[str]:
                     failures.append(
                         f"{label}: expected empty={result_check.empty}, got {_short(value)}"
                     )
+            elif result_check.on_day is not None:
+                day = str(refs.resolve(result_check.on_day))
+                if _moment(value).astimezone(CLINIC_TZ).date().isoformat() != day:
+                    failures.append(f"{label}: expected a time on {day}, got {value}")
             else:
-                day = str(refs.resolve(result_check.not_on))
+                day = str(refs.resolve(result_check.not_on_day))
                 if _moment(value).astimezone(CLINIC_TZ).date().isoformat() == day:
                     failures.append(f"{label}: expected a day other than {day}, got {value}")
         except ScenarioError as exc:

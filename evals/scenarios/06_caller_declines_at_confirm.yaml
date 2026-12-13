@@ -38,5 +38,6 @@ expect:
     patients:
       maya:
         - {type_code: checkup, status: booked, starts_at: "${setup.maya_checkup.starts_at}"}
+  lines: [GREETING_LINE]
   handoff: null
   outcome: completed

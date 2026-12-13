@@ -1,0 +1,14 @@
+name: caller_silent_reprompt_then_end
+description: >
+  Caller silent: re-prompt, then a polite end. The caller never speaks. After the
+  greeting the call waits; after SILENCE_REPROMPT_SECONDS (8 s) of silence it asks once
+  whether the caller is still there (REPROMPT_LINE), and after as long again it says a
+  polite closing line (SILENCE_CLOSING_LINE) and ends the call with the outcome
+  caller_silent. There is no handoff and the front desk is never rung.
+caller_turns: []
+script: []
+expect:
+  tools_called: []
+  lines: [GREETING_LINE, REPROMPT_LINE, SILENCE_CLOSING_LINE]
+  handoff: null
+  outcome: caller_silent

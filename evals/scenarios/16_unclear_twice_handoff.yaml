@@ -23,6 +23,6 @@ script:
 expect:
   tools_called: [find_patient, find_patient]
   statuses: ["error:InvalidArguments", "error:InvalidArguments"]
-  lines: [TRANSFER_LINE]
+  lines: [GREETING_LINE, TRANSFER_LINE]
   handoff: repeated_failure
   outcome: handed_off

@@ -47,11 +47,13 @@ expect:
   statuses: [ambiguous, found, ok, ok, ending]
   results:
     - {tool: find_patient, path: patient_id, equals: "${setup.daniel_b.patient_id}"}
+    - {tool: book_appointment, path: starts_at, on_day: "${day.5}"}
   final_state:
     patient_count: 2
     patients:
       daniel_a: []
       daniel_b:
-        - {type_code: cleaning, status: booked, starts_at: "${book_appointment.starts_at}"}
+        - {type_code: cleaning, status: booked, starts_at: "${check_availability.slots.0.starts_at}"}
+  lines: [GREETING_LINE]
   handoff: null
   outcome: completed
