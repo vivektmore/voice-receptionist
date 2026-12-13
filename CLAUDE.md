@@ -1,31 +1,61 @@
 # voice-receptionist
 
-AI phone receptionist for a dental clinic, built on Azure (Voice Live, Communication Services) with FastAPI and Postgres.
+AI phone receptionist for a dental clinic on Azure (Voice Live, Communication Services),
+with FastAPI and Postgres. Read README.md for what it does and docs/adr/ for why.
 
 Swanvik Dental Studio is a fictional dental clinic used as the reference business; all data is synthetic.
 
 ## Commands
 
 - Setup: `uv sync`
-- Test: `uv run pytest`
-- Lint: `uv run ruff check .`
-- Type-check: `uv run mypy src tests/unit/test_voice_session_protocol.py` (the test file holds the check that the fake voice session matches its protocol)
-- Run locally: `docker compose up` (copy `.env.example` to `.env` first)
+- Test: `uv run pytest` (integration tests need Docker; skip with `-m "not integration"`)
+- Lint and format: `uv run ruff check .` and `uv run ruff format --check .`
+- Type-check: `uv run mypy src tests/unit/test_voice_session_protocol.py evals` (the test file checks the fake voice session against its protocol)
+- Scripted conversations: `uv run python evals/run.py --offline` (Docker, or `EVALS_DATABASE_URL`, which it empties and which may not name the app's `DATABASE_URL`); `--live` is manual and paid, reads `.env`, writes `evals/results/YYYY-MM-DD.md`
+- Run locally: `docker compose up` (copy `.env.example` to `.env` first; see docs/running-locally.md)
 - Migrate: `uv run alembic upgrade head` (start the database first with `docker compose up -d db`)
-- Seed synthetic data: `uv run python scripts/seed.py` (replaces providers, patients and appointments)
-- Both read `DATABASE_URL` from the environment; to take it from `.env`, add `--env-file .env` after `uv run`
-- Integration tests need Docker (Testcontainers Postgres); skip them with `uv run pytest -m "not integration"`
+- Seed synthetic data: `uv run python scripts/seed.py` (replaces providers, patients and appointments); deployed, the `receptionist-seed` job does the same
+- Migrate and seed read `DATABASE_URL`; to take it from `.env`, add `--env-file .env` after `uv run`
+- Infrastructure: `terraform -chdir=infra fmt -check -recursive`, `terraform -chdir=infra init -backend=false` and `terraform -chdir=infra validate`; plan, apply and releases are the owner's (docs/deploying.md)
+
+## Layout
+
+- `src/receptionist/`: the app (calls, voice session, tools, front desk, calls log and pages)
+- `src/receptionist/prompts/`, `src/receptionist/web/`: the system prompt; the browser pages
+- `migrations/`: Alembic history (shipped in the image for the migrations job)
+- `scripts/`: synthetic data seeding
+- `tests/`: unit and integration tests; `tests/fakes/` replaces every Azure service
+- `evals/`: scripted conversations (`scenarios/*.yaml`, format in `evals/README.md`; harness in `evals/harness/`)
+- `infra/`: Terraform for Azure (local state, git-ignored)
+- `docs/`: running locally, deploying, ADRs
 
 ## Conventions
 
-- Clinic hours, accepted insurance plans and holidays live in `src/receptionist/clinic.yaml`; the agent states only these.
-- Booking rules are pure functions in `src/receptionist/scheduling.py` (no I/O); callers load bookings from the database and pass them in. All datetimes are timezone-aware, judged in `America/New_York`.
-- Clinic tools live in `src/receptionist/tools.py` with the shape `(session, settings, call_id, req)`; run each call through `tools.run_tool` so a failed call still commits its one `audit_log` row. Move and cancel return a preview with a confirm token first and act only when called again with that token.
-- Book, move and cancel need the `identity_token` that `find_patient` (one match on full name and date of birth) or `register_patient` returned for that `patient_id` in the same call; another patient's appointment reads as not found.
-- Tool errors are the `DomainError` subclasses in `src/receptionist/errors.py`; their `message` is safe to show the agent.
-- The voice agent's system prompt is `src/receptionist/prompts/system.md`, filled only from `clinic.yaml` and today's date; never put caller text in it.
-- Talk to Voice Live through `VoiceSession` (`src/receptionist/voice_session.py`); tests use `tests/fakes/fake_voice_session.py` and never call Azure. Manual check with real keys: `uv run python -m receptionist.voice_session --smoke`.
-- One call is one `CallOrchestrator` (`src/receptionist/call.py`): it answers every `FunctionCall` with a result (also on errors and handoffs, or the session stalls), runs clinic tools through `mcp_server.invoke_tool` with the call's own id, and never logs caller text or argument values. When to force a handoff is the pure `should_force_handoff` in `src/receptionist/handoff_policy.py`. Tests drive time with `tests/fakes/fake_clock.py`, never by sleeping.
-- Calls come in through ACS Call Automation in `src/receptionist/calling.py`: Event Grid posts to `/api/events/incoming` with a webhook secret derived from `ACCESS_KEY` (print the address with `uv run python -m receptionist.calling event-grid-url`); callbacks and the media socket need Call Automation's signed token and a per-call token. `ACCESS_KEY` itself never goes in an address handed to Azure. Other parts plug in through `CallingHooks` (`on_handoff`, `on_call_finished`, `on_recording_ready`, `on_call_event`, `voice_session_factory`); `on_call_finished` is the app's own hook and may be replaced, while parts that must hear of every finished call (the front desk) append to `finish_listeners`; tests swap in `tests/fakes/fake_acs.py`. Phone numbers are compared in E.164 (`phone_numbers.to_e164`); an empty `ALLOWED_CALLER_NUMBERS` rejects every phone call.
-- The front desk is `src/receptionist/front_desk.py`: a handoff rings the front desk page's ACS identity (kept in the `acs_identities` table, never in config) into the call with Add Participant for `HANDOFF_RING_SECONDS` (Call Automation's invitation timeout decides a miss; the app's clock gives up `HANDOFF_RING_GRACE_SECONDS` later only if that word never comes); an answered call is left with `CallControl.leave`, and a handoff nobody answered is stored as `handoff_status='missed'` with its summary. The agent ends a call itself with the `end_call` session tool, not an MCP tool.
-- Call records live in `src/receptionist/calls_log.py`: it is the app's `on_call_finished` (record and metrics on the `calls` row, one JSON log line with ids and metrics only, never names, numbers or transcript text), `on_call_abandoned` (a call that never reached a record is closed as `error` with an `outcome_detail`) and `on_recording_ready` (the recording is downloaded from Call Automation and written to a `RecordingStore` under a key, never a URL). `src/receptionist/recordings.py` holds the store; Blob Storage is reached with `DefaultAzureCredential`, never a key or SAS, and tests use `tests/fakes/fake_recordings.py`. The calls page (`/calls`, `src/receptionist/calls_page.py`) is rendered on the server with every value escaped, runs no script and streams recordings through the app.
+- Clinic facts (hours, insurance plans, holidays) live only in `src/receptionist/clinic.yaml`. The system prompt (`prompts/system.md`) is filled only from it and today's date, never from caller text.
+- Booking rules are pure functions in `scheduling.py`; datetimes are timezone-aware, judged in `America/New_York`.
+- Clinic tools (`tools.py`) run through `mcp_server.invoke_tool` / `tools.run_tool`, so every call, failed or not, leaves one `audit_log` row. Move and cancel return a preview with a confirm token and act only when called again with it. Book, move and cancel need the `identity_token` from `find_patient` or `register_patient` in the same call.
+- Tool errors are the `DomainError` subclasses in `errors.py`; their `message` is safe to show the agent.
+- One call is one `CallOrchestrator` (`call.py`): every `FunctionCall` gets a result, even on errors and handoffs, or the session stalls. Forced handoffs are the pure `handoff_policy.should_force_handoff`. Tests drive time with `fakes/fake_clock.py`, never by sleeping.
+- Every call opens with `call.greeting_line` (clinic name from `clinic.yaml`; says the call may be recorded only when it is) via `say()`; the prompt tells the model not to greet again. After `SILENCE_REPROMPT_SECONDS` of quiet the caller hears `REPROMPT_LINE`, then `SILENCE_CLOSING_LINE` and outcome `caller_silent`. The caller is speaking only between the service's SpeechStarted and SpeechStopped.
+- Calls come in through Call Automation in `calling.py`. Every address handed to Azure carries a token for its purpose (the Event Grid webhook secret is derived from `ACCESS_KEY`; print it with `uv run python -m receptionist.calling event-grid-url`); `ACCESS_KEY` itself never goes in one. Callbacks and the media socket also need Call Automation's signed token. Phone numbers are compared in E.164; an empty `ALLOWED_CALLER_NUMBERS` rejects every phone call.
+- Parts plug in through `CallingHooks`; `on_call_finished` belongs to `calls_log` and may be replaced, while parts that must hear of every finished call (the front desk) append to `finish_listeners`.
+- A call's server call id is stored on its `calls` row when it connects, so a recording event that arrives after a restart still finds its call.
+- Recordings: Event Grid is answered at once and the copy runs in the background. It downloads from Call Automation, writes to the `RecordingStore` under a key (never a URL) and then deletes Call Automation's copy. It is idempotent: a stored recording is never undone by a later or failed copy. Blob Storage is reached with `DefaultAzureCredential` only.
+- The front desk (`front_desk.py`) is rung in with Add Participant; Call Automation's invitation timeout decides a miss, the app's clock is only a backstop. The agent ends a call with the `end_call` session tool.
+- Scripted conversations check the call flow and tools against scripted agent turns, not the model. Expect the slot the caller accepted and the day they asked for, never the tested tool's own output. A new call behaviour gets a scenario.
+- Logs carry ids, tool names, reasons, counts and timings: never caller text, names, numbers, argument values or transcript text.
+- Calls in progress live in one process's memory: one replica only (`max_replicas = 1`).
+
+## Don'ts
+
+- No secrets, keys, connection strings, SAS, real Azure ids, resource names, endpoints or phone numbers in any committed file or commit message: the repo is public. Placeholders only; `.env`, `*.tfvars` and Terraform state stay git-ignored.
+- No real people, clinics or numbers: Faker with seed 20261211, `@example.com`, 555-0100 to 555-0199.
+- No live Azure calls in tests or CI; use `tests/fakes/`.
+- No new dependency without a reason; don't edit existing files in `migrations/versions/` (add a new revision).
+- Don't run `terraform apply`, deploy, run the live scripted conversations or push a release tag without the owner's yes.
+
+## Definition of done
+
+- ruff (check and format), mypy and pytest pass; coverage stays at or above 80%; the offline scripted conversations pass.
+- Terraform changes pass `fmt -check` and `validate`.
+- docs (README, docs/, an ADR) updated when behaviour or a decision changed.
