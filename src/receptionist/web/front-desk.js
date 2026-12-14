@@ -9,6 +9,7 @@ const answerButton = document.getElementById("answer");
 const hangUpButton = document.getElementById("hang-up");
 const statusText = document.getElementById("status");
 const incomingList = document.getElementById("incoming");
+const incomingHeading = document.getElementById("incoming-heading");
 const missedList = document.getElementById("missed");
 
 const REASONS = {
@@ -89,6 +90,7 @@ function clearIncoming(callId) {
   const shown = incomingList.querySelector(".card");
   if (!shown || (callId !== undefined && shown.dataset.callId !== String(callId))) return;
   incomingList.replaceChildren(element("li", "Nobody is waiting.", "empty"));
+  incomingHeading.textContent = "Incoming handoff";
 }
 
 function addMissed(event) {
@@ -129,9 +131,13 @@ async function answer() {
     incomingCall = null;
     hangUpButton.disabled = false;
     showState();
-    clearIncoming();
+    // The summary stays on screen while the front desk talks to the caller.
+    incomingHeading.textContent = "On the call";
     call.on("stateChanged", () => {
-      if (call && call.state === "Disconnected") ready();
+      if (call && call.state === "Disconnected") {
+        clearIncoming();
+        ready();
+      }
     });
   } catch (error) {
     setStatus(error instanceof Error ? error.message : "The call could not be answered.");

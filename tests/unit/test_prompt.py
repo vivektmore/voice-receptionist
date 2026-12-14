@@ -129,3 +129,31 @@ def test_prompt_defaults_to_today_in_clinic_time() -> None:
 
     today = datetime.now(CLINIC_TZ).date()
     assert f"{today:%A, %B} {today.day}, {today.year}" in prompt
+
+
+def test_prompt_has_the_agent_hand_off_before_announcing_it() -> None:
+    """A model that announces the transfer may end its reply there and never call the tool,
+    leaving the caller on hold until the silence timer hangs up. The call says the transfer
+    line itself when the agent hands off without speaking, so the tool comes first."""
+    prompt = render_system_prompt(load_clinic(), today=TODAY)
+    section = prompt.split("# Handing over to a person", 1)[1].split("\n# ", 1)[0]
+
+    assert "Call transfer_to_front_desk straight away, before saying anything" in section
+    assert "Tell the caller you are connecting them" not in section
+    assert "Never say you are transferring or connecting the caller" in section
+    assert "in the same reply" in section
+
+
+def test_prompt_never_lets_the_agent_end_a_reply_on_a_promise() -> None:
+    """On live calls the agent said "I'll proceed to book it now" and ended its reply
+    without calling book_appointment, so nothing was booked. An announced action is called
+    in the same reply, and the caller hears they are booked only from book_appointment's
+    summary."""
+    prompt = render_system_prompt(load_clinic(), today=TODAY)
+    speaking = prompt.split("# How to speak", 1)[1].split("\n# ", 1)[0]
+    booking = prompt.split("# Booking", 1)[1].split("\n# ", 1)[0]
+
+    assert "Never end a reply by saying you will do something" in speaking
+    assert "call the tool in the same reply" in speaking
+    assert "call book_appointment straight away" in booking
+    assert "Never say an appointment is booked until book_appointment" in booking

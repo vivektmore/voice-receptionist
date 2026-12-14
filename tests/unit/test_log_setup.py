@@ -117,3 +117,43 @@ def test_the_apps_lines_are_written_once_even_under_a_root_handler(
     assert app_logger.propagate is False
     assert len(stream.getvalue().splitlines()) == 1
     assert host.stream.getvalue() == ""
+
+
+@pytest.mark.parametrize(
+    ("logger_name", "message", "path"),
+    [
+        # uvicorn's access line: client, method, path with query, HTTP version, status
+        ("uvicorn.access", '%s - "%s %s HTTP/%s" %d', "/?key=owner-access-key"),
+        ("uvicorn.access", '%s - "%s %s HTTP/%s" %d', "/api/events/incoming?token=hook-secret"),
+        (
+            "uvicorn.access",
+            '%s - "%s %s HTTP/%s" %d',
+            "/api/events/callback?call=7&token=callback-token",
+        ),
+        # uvicorn's WebSocket line: client, path with query
+        ("uvicorn.error", '%s - "WebSocket %s" [accepted]', "/media/7?token=media-token"),
+    ],
+)
+def test_server_lines_never_carry_the_query_string(
+    logger_name: str, message: str, path: str
+) -> None:
+    """Every secret the app takes in an address (the owner's key, the webhook secret, the
+    callback and media tokens) is in its query string, so server lines drop it."""
+    configure_logging()
+    configure_logging()
+    logger = logging.getLogger(logger_name)
+    stream = io.StringIO()
+    handler = logging.StreamHandler(stream)
+    logger.addHandler(handler)
+    try:
+        if logger_name == "uvicorn.access":
+            logger.warning(message, "10.0.0.1:5000", "GET", path, "1.1", 200)
+        else:
+            logger.warning(message, "10.0.0.1:5000", path)
+    finally:
+        logger.removeHandler(handler)
+
+    line = stream.getvalue()
+    assert path.partition("?")[0] in line
+    assert "?" not in line
+    assert path.partition("?")[2] not in line

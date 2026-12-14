@@ -113,7 +113,8 @@ Every call ends after `MAX_CALL_SECONDS` (at most 300) from when it was answered
    on its own; while it has lost its connection to ACS its status reads **Disconnected**.
 2. Place a browser call (step 5) and ask for a person. The front desk page shows the
    caller's summary card and rings for `HANDOFF_RING_SECONDS` (20 by default).
-3. Press **Answer**: you talk to the caller, and the receptionist leaves the call.
+3. Press **Answer**: you talk to the caller, and the receptionist leaves the call. The
+   summary card stays on screen, under **On the call**, until the call ends.
 4. If nobody answers in time, the receptionist takes a message, and the handoff is listed
    under missed handoffs on the front desk page, with its summary, for a callback.
 

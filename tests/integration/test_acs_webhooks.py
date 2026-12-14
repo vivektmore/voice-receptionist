@@ -617,6 +617,9 @@ def test_the_media_socket_is_refused_without_proof(
     problem: str,
 ) -> None:
     hooks.script = []
+    # For "second", the session stays open, so the first connection ends only when the
+    # caller leaves; otherwise its end would race the session's.
+    hooks.hang = problem == "second"
     clock = fake_clock(client)
     media, _ = connect_call(client, calling_settings, keys)
     path, _, token = media.partition("?token=")
@@ -630,13 +633,20 @@ def test_the_media_socket_is_refused_without_proof(
     else:  # the call already had its media connection, which ended
         with client.websocket_connect(media, headers=headers) as socket:
             socket.send_text(media_message(FRAME))
+            socket.close()
 
     with pytest.raises(WebSocketDisconnect), client.websocket_connect(media, headers=headers) as s:
         s.receive_text()
 
-    if problem != "second":
+    if problem == "second":
+        # The caller left on the first connection: the call is over and nobody hangs up.
+        [record] = hooks.finished
+        assert record.outcome == "completed"
         assert control(client.app).hang_ups == []  # type: ignore[arg-type]
-        assert client.app.state.calling.calls.get(1) is not None  # type: ignore[attr-defined]
+        assert client.app.state.calling.calls.get(1) is None  # type: ignore[attr-defined]
+        return
+    assert control(client.app).hang_ups == []  # type: ignore[arg-type]
+    assert client.app.state.calling.calls.get(1) is not None  # type: ignore[attr-defined]
     # Nothing bridges the call within the timeout, so the caller is not left in silence.
     advance(client, clock, BRIDGE_TIMEOUT_SECONDS)
     assert control(client.app).hang_ups == ["connection-1"]  # type: ignore[arg-type]
