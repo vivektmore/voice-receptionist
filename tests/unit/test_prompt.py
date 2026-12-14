@@ -129,3 +129,16 @@ def test_prompt_defaults_to_today_in_clinic_time() -> None:
 
     today = datetime.now(CLINIC_TZ).date()
     assert f"{today:%A, %B} {today.day}, {today.year}" in prompt
+
+
+def test_prompt_has_the_agent_hand_off_before_announcing_it() -> None:
+    """A model that announces the transfer may end its reply there and never call the tool,
+    leaving the caller on hold until the silence timer hangs up. The call says the transfer
+    line itself when the agent hands off without speaking, so the tool comes first."""
+    prompt = render_system_prompt(load_clinic(), today=TODAY)
+    section = prompt.split("# Handing over to a person", 1)[1].split("\n# ", 1)[0]
+
+    assert "Call transfer_to_front_desk straight away, before saying anything" in section
+    assert "Tell the caller you are connecting them" not in section
+    assert "Never say you are transferring or connecting the caller" in section
+    assert "in the same reply" in section

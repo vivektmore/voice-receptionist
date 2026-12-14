@@ -825,7 +825,8 @@ class CallOrchestrator:
             request.reason,
             request.urgency,
         )
-        # The model is told to tell the caller first; if it did not, the agent says the line.
+        # The model is told to hand off before speaking, so the call says the transfer line;
+        # when the model spoke first anyway, the caller has already been told.
         self._decide_handoff(request.reason, say_transfer_line=not self._agent_spoke)
         await self._reply(call.call_id, dict(TRANSFER_STARTED), respond=False)
 
