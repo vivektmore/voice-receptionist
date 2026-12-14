@@ -211,8 +211,15 @@ resource "azurerm_container_app_environment" "main" {
   name                       = "cae-voice-receptionist"
   location                   = azurerm_resource_group.main.location
   resource_group_name        = azurerm_resource_group.main.name
+  logs_destination           = "log-analytics"
   log_analytics_workspace_id = azurerm_log_analytics_workspace.main.id
   tags                       = local.tags
+
+  # Azure gives every new environment this profile; declaring it keeps plans from drifting.
+  workload_profile {
+    name                  = "Consumption"
+    workload_profile_type = "Consumption"
+  }
 }
 
 resource "azurerm_container_app_environment_storage" "db" {
@@ -229,6 +236,7 @@ resource "azurerm_container_app_environment_storage" "db" {
 resource "azurerm_container_app" "db" {
   name                         = local.db_name
   container_app_environment_id = azurerm_container_app_environment.main.id
+  workload_profile_name        = "Consumption"
   resource_group_name          = azurerm_resource_group.main.name
   revision_mode                = "Single"
   tags                         = local.tags
@@ -300,6 +308,7 @@ resource "azurerm_container_app" "db" {
 resource "azurerm_container_app" "app" {
   name                         = local.app_name
   container_app_environment_id = azurerm_container_app_environment.main.id
+  workload_profile_name        = "Consumption"
   resource_group_name          = azurerm_resource_group.main.name
   revision_mode                = "Single"
   tags                         = local.tags
@@ -446,6 +455,7 @@ resource "azurerm_container_app_job" "migrate" {
   location                     = azurerm_resource_group.main.location
   resource_group_name          = azurerm_resource_group.main.name
   container_app_environment_id = azurerm_container_app_environment.main.id
+  workload_profile_name        = "Consumption"
   replica_timeout_in_seconds   = 600
   replica_retry_limit          = 0
   tags                         = local.tags
@@ -488,6 +498,7 @@ resource "azurerm_container_app_job" "seed" {
   location                     = azurerm_resource_group.main.location
   resource_group_name          = azurerm_resource_group.main.name
   container_app_environment_id = azurerm_container_app_environment.main.id
+  workload_profile_name        = "Consumption"
   replica_timeout_in_seconds   = 600
   replica_retry_limit          = 0
   tags                         = local.tags
