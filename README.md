@@ -4,6 +4,12 @@ An AI phone receptionist for a dental clinic: it answers calls, books, moves and
 appointments, answers hours and insurance questions, and hands the caller to a person with
 a written summary when it should not carry on alone. Built on Azure.
 
+![A live call: the receptionist registers a new patient, books a checkup and answers two questions; the caller asks for a person and the front desk page rings with a summary](docs/media/call-and-handoff.gif)
+
+*A live call to the deployed service, with a synthetic caller voice: the agent books a
+checkup, then hands the caller to the front desk with a written summary. The wait for the
+front desk to ring is shown at 3× speed.*
+
 ## What it does
 
 - **Books, moves and cancels appointments in one spoken conversation.** It checks the
@@ -82,15 +88,17 @@ Measured on 2026-12-14:
 
 | Measure | Value |
 |---|---|
-| Tests (`uv run pytest --cov`) | 679 passed |
+| Tests (`uv run pytest --cov`) | 680 passed |
 | Line and branch coverage | 99.56% (gate: 80%) |
 | Scripted conversations, offline (`uv run python evals/run.py --offline`) | 18 of 18 pass |
+| Response latency on live browser calls (5 calls, 1–2.5 minutes each) | p50 309–845 ms, p95 619–2,767 ms per call |
 
 The offline conversations check the call flow and the tools (tool order and results, the
 confirm step, the database afterwards, the handoff and the fixed lines) against scripted
-agent turns; they do not measure the model. Live scenario scores, response latency
-(p50/p95) and cost per call come from the first live run against Azure (`--live`) and will
-be added here with their date.
+agent turns; they do not measure the model. The live latencies are from calls to the
+deployed service (Azure, East US 2), from the end of the caller's turn to the agent's first
+audio, as shown on the calls page. Live scenario scores and cost per call come from the
+first live run against Azure (`--live`) and will be added here with their date.
 
 ## Tech stack
 
