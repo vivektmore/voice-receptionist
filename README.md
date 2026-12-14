@@ -88,10 +88,10 @@ Measured on 2026-12-14:
 
 | Measure | Value |
 |---|---|
-| Tests (`uv run pytest --cov`) | 680 passed |
+| Tests (`uv run pytest --cov`) | 681 passed |
 | Line and branch coverage | 99.56% (gate: 80%) |
 | Scripted conversations, offline (`uv run python evals/run.py --offline`) | 18 of 18 pass |
-| Response latency on live browser calls (5 calls, 1–2.5 minutes each) | p50 309–845 ms, p95 619–2,767 ms per call |
+| Response latency on live browser calls (7 calls, 1–2.5 minutes each) | p50 309–845 ms, p95 619–2,767 ms per call |
 
 The offline conversations check the call flow and the tools (tool order and results, the
 confirm step, the database afterwards, the handoff and the fixed lines) against scripted
