@@ -40,6 +40,7 @@ from mcp_types import (
     PaginatedRequestParams,
     TextContent,
     Tool,
+    ToolAnnotations,
 )
 from pydantic import BaseModel, SecretStr, ValidationError
 from sqlalchemy import Engine
@@ -84,6 +85,19 @@ _RETRY_KEY = (
     "same request."
 )
 
+# Every hint is explicit: hosts use them to warn before a call, and some reject tools that
+# leave any of the four unset. `idempotent` holds because a repeated idempotency_key returns
+# the first result; move and cancel are destructive because they change a booked appointment.
+READ_ONLY = ToolAnnotations(
+    read_only_hint=True, destructive_hint=False, idempotent_hint=True, open_world_hint=False
+)
+ADDITIVE_WRITE = ToolAnnotations(
+    read_only_hint=False, destructive_hint=False, idempotent_hint=True, open_world_hint=False
+)
+DESTRUCTIVE_WRITE = ToolAnnotations(
+    read_only_hint=False, destructive_hint=True, idempotent_hint=True, open_world_hint=False
+)
+
 type ToolResult = BaseModel | list[SlotOut]
 
 
@@ -110,6 +124,7 @@ class ClinicTool:
     description: str
     request: type[BaseModel]
     run: ToolRun
+    annotations: ToolAnnotations
 
     @property
     def parameters(self) -> dict[str, Any]:
@@ -131,6 +146,7 @@ TOOLS: tuple[ClinicTool, ...] = (
         ),
         request=AvailabilityRequest,
         run=tools.check_availability,
+        annotations=READ_ONLY,
     ),
     ClinicTool(
         name="find_patient",
@@ -146,6 +162,7 @@ TOOLS: tuple[ClinicTool, ...] = (
         ),
         request=FindPatientRequest,
         run=tools.find_patient,
+        annotations=READ_ONLY,
     ),
     ClinicTool(
         name="register_patient",
@@ -158,6 +175,7 @@ TOOLS: tuple[ClinicTool, ...] = (
         ),
         request=RegisterPatientRequest,
         run=tools.register_patient,
+        annotations=ADDITIVE_WRITE,
     ),
     ClinicTool(
         name="book_appointment",
@@ -170,6 +188,7 @@ TOOLS: tuple[ClinicTool, ...] = (
         ),
         request=BookRequest,
         run=tools.book_appointment,
+        annotations=ADDITIVE_WRITE,
     ),
     ClinicTool(
         name="move_appointment",
@@ -183,6 +202,7 @@ TOOLS: tuple[ClinicTool, ...] = (
         ),
         request=MoveRequest,
         run=tools.move_appointment,
+        annotations=DESTRUCTIVE_WRITE,
     ),
     ClinicTool(
         name="cancel_appointment",
@@ -195,6 +215,7 @@ TOOLS: tuple[ClinicTool, ...] = (
         ),
         request=CancelRequest,
         run=tools.cancel_appointment,
+        annotations=DESTRUCTIVE_WRITE,
     ),
 )
 _BY_NAME = {tool.name: tool for tool in TOOLS}
@@ -238,7 +259,12 @@ def tool_specs() -> list[FunctionSpec]:
 def list_tools() -> list[Tool]:
     """The clinic tools as MCP tool definitions."""
     return [
-        Tool(name=tool.name, description=tool.description, input_schema=tool.parameters)
+        Tool(
+            name=tool.name,
+            description=tool.description,
+            input_schema=tool.parameters,
+            annotations=tool.annotations,
+        )
         for tool in TOOLS
     ]
 

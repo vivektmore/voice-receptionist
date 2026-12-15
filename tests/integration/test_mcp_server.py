@@ -289,6 +289,23 @@ def test_tool_specs_match_the_mcp_tools() -> None:
         assert "$ref" not in json.dumps(spec) and "$defs" not in json.dumps(spec)
 
 
+def test_every_tool_declares_all_four_hints() -> None:
+    hints = {}
+    for tool in mcp_server.list_tools():
+        assert tool.annotations is not None, tool.name
+        a = tool.annotations
+        hints[tool.name] = (
+            a.read_only_hint,
+            a.destructive_hint,
+            a.idempotent_hint,
+            a.open_world_hint,
+        )
+
+    assert all(isinstance(v, bool) for h in hints.values() for v in h)
+    assert {n for n, h in hints.items() if h[0]} == {"check_availability", "find_patient"}
+    assert {n for n, h in hints.items() if h[1]} == {"move_appointment", "cancel_appointment"}
+
+
 def test_http_transport_requires_access_key(engine: Engine, settings: Settings) -> None:
     http = TestClient(create_app(settings, engine))
     body = {"jsonrpc": "2.0", "id": 1, "method": "tools/list"}
