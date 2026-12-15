@@ -1,4 +1,4 @@
-# voice-receptionist
+# Voice Receptionist: AI phone agent that books appointments
 
 An AI phone receptionist for a dental clinic: it answers calls, books, moves and cancels
 appointments, answers hours and insurance questions, and hands the caller to a person with
