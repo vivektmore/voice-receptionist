@@ -99,8 +99,10 @@ The offline conversations check the call flow and the tools (tool order and resu
 confirm step, the database afterwards, the handoff and the fixed lines) against scripted
 agent turns; they do not measure the model. The live latencies are from calls to the
 deployed service (Azure, East US 2), from the end of the caller's turn to the agent's first
-audio, as shown on the calls page. Live scenario scores and cost per call come from the
-first live run against Azure (`--live`) and will be added here with their date.
+audio, as shown on the calls page.
+
+Not measured: how often the live model gets the scripted conversations right, and cost per
+call. `uv run python evals/run.py --live` runs those conversations against Azure (paid).
 
 ## Tech stack
 
