@@ -4,11 +4,13 @@ An AI phone receptionist for a dental clinic: it answers calls, books, moves and
 appointments, answers hours and insurance questions, and hands the caller to a person with
 a written summary when it should not carry on alone. Built on Azure.
 
-![A live call: the receptionist registers a new patient, books a checkup and answers two questions; the caller asks for a person and the front desk page rings with a summary](docs/media/call-and-handoff.gif)
+[![A live call: the receptionist registers a new patient, books a checkup and answers two questions; the caller asks for a person and the front desk page rings with a summary](docs/media/call-and-handoff.gif)](https://youtu.be/uwOzZGRUCAo)
 
 *A live call to the deployed service, with a synthetic caller voice: the agent books a
 checkup, then hands the caller to the front desk with a written summary. The wait for the
 front desk to ring is shown at 3× speed.*
+
+▶ **[Watch the 4-minute walkthrough](https://youtu.be/uwOzZGRUCAo)**: the full live call, then how it works, what breaks and how it is handled, and the numbers. The hosted service is private, so the recording stands in for a live link.
 
 ## What it does
 
