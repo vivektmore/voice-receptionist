@@ -159,6 +159,17 @@ Left out on purpose, to keep the scope to one clinic's receptionist:
 - Serving the ACS Calling SDK bundle from the app itself, pinned with Subresource Integrity,
   instead of loading it from jsDelivr.
 
+## Production & engineering standards
+
+- **Privacy-safe logging & secret hygiene:** Log filters ([`log_setup.py`](src/receptionist/log_setup.py)) strip query strings and tokens from HTTP/WebSocket access logs and redact emails, phone numbers, bearer tokens, and API keys before emission, verified by unit tests ([`test_log_setup.py`](tests/unit/test_log_setup.py)).
+- **Deterministic call-flow & booking guardrails:** Two-step confirmation tokens for moves/cancellations, the 24-hour change policy, silence reprompting, call time caps, per-purpose signed callback/media verification, and front-desk handoff rules are enforced in code rather than relying on the voice model alone.
+- **Automated quality gates & scripted evals:** Every pull request runs `ruff`, `mypy --strict`, `pytest --cov` (`>= 80%` gate with Testcontainers Postgres), 18 scripted offline conversations ([`evals/run.py`](evals/run.py)), `gitleaks` secret scanning, Docker build checks, and Terraform validation ([`ci.yml`](.github/workflows/ci.yml)).
+- **Zero-secret Azure delivery & safe rollouts:** Recordings use the app's managed identity (no storage keys), [`infra/`](infra/) Terraform (with committed multi-platform `.terraform.lock.hcl`) provisions isolated migration/seed Container App jobs, and [`deploy.yml`](.github/workflows/deploy.yml) gates releases on CI using passwordless Azure OIDC and revision-verified `/health` checks.
+
+## Adapting this for your team
+
+This service is structured for rapid clinic or call-center customization: update business facts, hours, and accepted plans in `clinic.yaml`, connect your practice-management system or CRM behind the clinic tool layer, swap telephony/voice settings for your Azure tenant, and provision directly into your Azure subscription via `infra/`.
+
 ---
 
 Swanvik Dental Studio is a fictional dental clinic used as the reference business; all data is synthetic.
