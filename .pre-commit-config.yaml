@@ -19,6 +19,12 @@ repos:
 
   - repo: local
     hooks:
+      - id: banned-words
+        name: banned words in committed files
+        language: pygrep
+        entry: '\b(demo|demos|portfolio|sample project|freelance|freelancing)\b'
+        args: [--ignore-case]
+        exclude: '(^|/)CLAUDE\.md$|^\.pre-commit-config\.yaml$|\.lock$'
       - id: mypy
         name: mypy
         entry: uv run mypy src tests/unit/test_voice_session_protocol.py evals

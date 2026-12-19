@@ -28,7 +28,7 @@ from receptionist.clinic import CLINIC_TZ
 
 pytestmark = pytest.mark.anyio
 
-EXPECTED_SCENARIOS = 18
+EXPECTED_SCENARIOS = 19
 
 
 @pytest.fixture(scope="module")
