@@ -1,6 +1,6 @@
 [project]
 name = "receptionist"
-version = "0.1.0"
+version = "1.0.0"
 description = "AI phone receptionist for Swanvik Dental Studio, a fictional dental clinic, built on Azure."
 license = "MIT"
 license-files = ["LICENSE"]

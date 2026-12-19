@@ -93,8 +93,7 @@ variable "voice_live_prices_usd_per_1m" {
   }
 }
 
-variable "budget_amount_usd" {
-  description = "Monthly budget for the resource group, in US dollars. Alerts go out at half of it and at all of it ($20 and $40 by default)."
+variable "monthly_budget_amount" {
+  description = "Monthly budget for this resource group, in the subscription's billing currency (USD, EUR, INR, ...); alerts fire at 50% and 100%. No default, because the same number means a different amount in each currency."
   type        = number
-  default     = 40
 }
