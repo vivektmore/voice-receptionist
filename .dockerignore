@@ -19,3 +19,4 @@ infra/
 Dockerfile
 compose.yaml
 .pre-commit-config.yaml
+media-src/
