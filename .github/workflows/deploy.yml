@@ -2,6 +2,7 @@ name: Deploy
 
 # Runs on a version tag or by hand, never on a push to a branch. A manual run with "deploy"
 # off only builds and pushes the image (the first image, before the infrastructure exists).
+# A tag also rolls out to Azure only when the repository variable AZURE_DEPLOY is "true".
 on:
   push:
     tags: ["v*"]
@@ -79,7 +80,7 @@ jobs:
 
   deploy:
     needs: image
-    if: github.event_name == 'push' || inputs.deploy
+    if: (github.event_name == 'push' && vars.AZURE_DEPLOY == 'true') || inputs.deploy
     runs-on: ubuntu-latest
     timeout-minutes: 30
     # The environment gives the OIDC token a fixed subject for the federated credential.

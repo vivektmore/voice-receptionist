@@ -74,6 +74,44 @@ jobs:
           ignore-unfixed: true
           severity: CRITICAL,HIGH
 
+  quick-start:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.14.0"
+          enable-cache: true
+
+      # The steps of docs/running-locally.md, so the image is started and not only built. Only
+      # ACCESS_KEY needs a real value to start; no call is placed and Azure is never reached.
+      - name: Write .env
+        run: |
+          key="$(python3 -c 'import secrets; print(secrets.token_urlsafe(32))')"
+          echo "::add-mask::${key}"
+          sed "s|^ACCESS_KEY=.*|ACCESS_KEY=${key}|" .env.example > .env
+      - run: uv sync --locked
+      - run: docker compose up -d --wait db
+      - run: uv run --env-file .env alembic upgrade head
+      - run: uv run --env-file .env python scripts/seed.py
+      - run: docker compose up -d --build --wait app
+
+      - name: Check the running app
+        run: |
+          base=http://127.0.0.1:8000
+          curl --fail --silent --show-error "${base}/health"
+          # The calls page reads the database and needs the owner's session.
+          key="$(sed -n 's/^ACCESS_KEY=//p' .env)"
+          test "$(curl --silent --output /dev/null --write-out '%{http_code}' "${base}/calls")" != 200
+          curl --fail --silent --show-error --output /dev/null --cookie-jar session.txt "${base}/?key=${key}"
+          cookie="$(awk '$6 != "" && $7 != "" {print $6 "=" $7}' session.txt | tail -1)"
+          curl --fail --silent --show-error --output /dev/null --header "Cookie: ${cookie}" "${base}/calls"
+
+      - if: failure()
+        run: docker compose logs --no-color --tail 100
+
   terraform:
     runs-on: ubuntu-latest
     timeout-minutes: 10

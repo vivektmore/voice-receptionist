@@ -21,7 +21,7 @@ One resource group, `rg-voice-receptionist`, tagged `project=voice-receptionist`
 | Foundry (AI Services) resource | Voice Live. Its models are fully managed, so no model deployment. |
 | Storage account with a private `recordings` container | Recordings. Shared keys are off; the app's identity has Storage Blob Data Contributor on the container. |
 | Storage account with a `pgdata` file share | The database files. |
-| Budget | Emails at 50% and 100% of $40 a month ($20 and $40). |
+| Budget | Emails at 50% and 100% of `monthly_budget_amount`, which you set in your billing currency. |
 
 Globally unique names get a random suffix, so `terraform output` is the place to read them.
 
@@ -114,10 +114,13 @@ names. In the repository's settings, add these secrets (to that environment or t
 repository): `AZURE_CLIENT_ID` (`<app-id>`), `AZURE_TENANT_ID` and `AZURE_SUBSCRIPTION_ID`.
 The workflow reads them and never prints them. Free.
 
-A pushed tag deploys without waiting for CI, so protect the `production` environment
-(**Settings > Environments > production**): limit deployment branches and tags to `v*` tags
-and `main`, and add yourself as a required reviewer, so each deployment waits for your
-approval.
+Then set the repository variable `AZURE_DEPLOY` to `true` (**Settings > Secrets and variables >
+Actions > Variables**). Without it a pushed tag runs CI and publishes the image but leaves Azure
+alone; remove it when you destroy the infrastructure.
+
+Protect the `production` environment (**Settings > Environments > production**): limit
+deployment branches and tags to `v*` tags and `main`, and add yourself as a required
+reviewer, so each deployment waits for your approval.
 
 ### 4. Subscribe to incoming calls and recordings
 
@@ -147,9 +150,9 @@ put it in `acs_resource_id` in `infra/terraform.tfvars` and apply again.
 
 ### 6. Release
 
-Push a version tag (`git tag v0.1.0 && git push origin v0.1.0`). The workflow builds the
-image (tagged with the version and the commit SHA), runs the migrations job on it, points
-the app at it and checks `GET /health`.
+Push a version tag (`git tag v1.0.0 && git push origin v1.0.0`). The workflow runs CI,
+builds the image (tagged with the version and the commit SHA) and, with `AZURE_DEPLOY` set,
+runs the migrations job on it, points the app at it and checks `GET /health`.
 
 ### 7. A phone number (optional)
 

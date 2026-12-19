@@ -79,12 +79,12 @@ resource "azurerm_resource_group" "main" {
   tags     = local.tags
 }
 
-# --- Budget: alerts at half and all of the monthly amount ($20 and $40 by default) ---
+# --- Budget: alerts at half and all of monthly_budget_amount ---
 
 resource "azurerm_consumption_budget_resource_group" "main" {
   name              = "budget-voice-receptionist"
   resource_group_id = azurerm_resource_group.main.id
-  amount            = var.budget_amount_usd
+  amount            = var.monthly_budget_amount
   time_grain        = "Monthly"
 
   time_period {

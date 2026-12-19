@@ -15,6 +15,7 @@ acs_phone_number       = ""
 allowed_caller_numbers = ""
 
 budget_alert_email = "you@example.com"
+monthly_budget_amount = 40 # in your subscription's billing currency (USD, EUR, INR, ...)
 
 # Optional:
 # app_min_replicas = 1   # keep one replica warm (billed) instead of scaling to zero
