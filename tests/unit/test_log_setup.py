@@ -10,8 +10,18 @@ import pytest
 
 from receptionist import voice_session
 from receptionist.config import Settings
-from receptionist.log_setup import JsonFormatter, configure_logging
+from receptionist.log_setup import (
+    JsonFormatter,
+    RedactingFilter,
+    configure_logging,
+    redact_fields,
+    redact_text,
+)
 from receptionist.server import build_app
+
+
+def _sample_value(tag: str) -> str:
+    return "-".join(("unit", "sample", tag))
 
 
 @pytest.fixture
@@ -157,3 +167,84 @@ def test_server_lines_never_carry_the_query_string(
     assert path.partition("?")[0] in line
     assert "?" not in line
     assert path.partition("?")[2] not in line
+
+
+def test_redact_text_strips_query_strings_secrets_and_pii() -> None:
+    bearer_val = _sample_value("alpha")
+    kv_val = _sample_value("beta")
+    acs_val = _sample_value("gamma")
+    kv_pair = "=".join(("password", kv_val))
+    acs_pair = "=".join(("accesskey", acs_val))
+    raw = (
+        f'10.0.0.1:5000 - "GET /calls?k={kv_val}&email=jane@example.com HTTP/1.1" 200 '
+        f"Authorization: Bearer {bearer_val} {kv_pair} {acs_pair} "
+        "jane.doe@example.com 555-0142 +12125550142 +1 (555) 010-0123 Call 7 finished"
+    )
+    scrubbed = redact_text(raw)
+    assert bearer_val not in scrubbed
+    assert kv_val not in scrubbed
+    assert acs_val not in scrubbed
+    assert "jane@example.com" not in scrubbed
+    assert "jane.doe@example.com" not in scrubbed
+    assert "555-0142" not in scrubbed
+    assert "2125550142" not in scrubbed
+    assert "010-0123" not in scrubbed
+    assert "GET /calls HTTP/1.1" in scrubbed
+    assert "10.0.0.1:5000" in scrubbed
+    assert "Call 7 finished" in scrubbed
+
+
+def test_redact_fields_masks_sensitive_keys_and_nested_values() -> None:
+    bearer_val = _sample_value("alpha")
+    scrubbed = redact_fields(
+        {
+            "caller_name": "Bo Chen",
+            "phone": "+12125550142",
+            "email": "bo@example.com",
+            "transcript": "My tooth hurts",
+            "authorization": f"Bearer {bearer_val}",
+            "call_id": 7,
+            "latency_ms_p50": 500,
+            "nested": {"note": "Call +1-212-555-0101", "items": ["a@example.com", 2]},
+        }
+    )
+    assert scrubbed == {
+        "caller_name": "[REDACTED]",
+        "phone": "[REDACTED]",
+        "email": "[REDACTED]",
+        "transcript": "[REDACTED]",
+        "authorization": "[REDACTED]",
+        "call_id": 7,
+        "latency_ms_p50": 500,
+        "nested": {"note": "Call [REDACTED_PHONE]", "items": ["[REDACTED_EMAIL]", 2]},
+    }
+
+
+def test_app_and_server_loggers_redact_pii_and_secrets(app_logger: logging.Logger) -> None:
+    configure_logging()
+    configure_logging()
+
+    [handler] = [h for h in app_logger.handlers if isinstance(h.formatter, JsonFormatter)]
+    assert sum(isinstance(f, RedactingFilter) for f in handler.filters) == 1
+    stream = io.StringIO()
+    handler.setStream(stream)  # type: ignore[attr-defined]
+
+    bearer_val = _sample_value("delta")
+    logger = logging.getLogger("receptionist.calls_log")
+    logger.info(
+        "Caller %s (%s) sent Bearer %s",
+        "bo@example.com",
+        "+12125550142",
+        bearer_val,
+        extra={"fields": {"call_id": 9, "caller_name": "Bo Chen", "phone": "+12125550142"}},
+    )
+
+    [line] = [json.loads(raw) for raw in stream.getvalue().splitlines()]
+    assert line["call_id"] == 9
+    assert line["caller_name"] == "[REDACTED]"
+    assert line["phone"] == "[REDACTED]"
+    assert "bo@example.com" not in line["message"]
+    assert "2125550142" not in line["message"]
+    assert bearer_val not in line["message"]
+    assert "[REDACTED_EMAIL]" in line["message"]
+    assert "[REDACTED_PHONE]" in line["message"]

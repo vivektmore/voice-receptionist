@@ -5,16 +5,95 @@ The app's own loggers (`receptionist.*`) write one JSON object per line to stand
 `extra={"fields": {...}}` (the calls log's line for each finished call). They do not
 propagate to the root logger, so a host's own handler never writes them twice. The Azure SDKs'
 loggers are left at Python's default, warnings and up, so request URLs never reach the log.
-uvicorn's own lines keep each request's path but lose its query string, which holds the
-access key and the tokens.
+Both the app's handler and uvicorn's server loggers scrub URL query strings, secrets, and PII
+(emails, phone numbers, and sensitive structured fields) before emitting.
 """
 
 import json
 import logging
+import re
+from collections.abc import Mapping
 from datetime import UTC, datetime
 from typing import Any, TextIO
 
 APP_LOGGER = "receptionist"
+
+_REDACTED = "[REDACTED]"
+_SENSITIVE_FIELD_KEYS = {
+    "api_key",
+    "authorization",
+    "body",
+    "caller_name",
+    "caller_need",
+    "date_of_birth",
+    "dob",
+    "email",
+    "full_name",
+    "name",
+    "password",
+    "phone",
+    "phone_number",
+    "secret",
+    "token",
+    "transcript",
+}
+_QUERY_PATTERN = re.compile(r"(/[^\s\"'?#]*)\?[^\s\"'#]+")
+_AUTH_SCHEME_PATTERN = re.compile(r"(?i)\b(bearer|basic)\s+[A-Za-z0-9._~+/=-]+")
+_SENSITIVE_KV_PATTERN = re.compile(
+    r"(?i)\b(authorization|api[_-]?key|access[_-]?key|password|secret)(\s*[:=]\s*)"
+    r"(?!bearer\b|basic\b)[^\s,;\"']+"
+)
+_EMAIL_PATTERN = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
+_PHONE_PATTERN = re.compile(
+    r"(?<![\d.])"
+    r"(?:\+\d{7,15}"
+    r"|(?:\+\d{1,3}[\s.-]?)?(?:\(\d{3}\)[\s.-]?|\d{3}[\s.-])\d{3}[\s.-]\d{4}"
+    r"|\+\d{1,3}(?:[\s-]\d{2,4}){2,4}"
+    r"|\b\d{3}-\d{4}\b)"
+    r"(?![\d.])"
+)
+
+
+def redact_text(text: str) -> str:
+    """Strip URL query strings and mask secrets, emails, and phone numbers."""
+    text = _QUERY_PATTERN.sub(r"\1", text)
+    text = _AUTH_SCHEME_PATTERN.sub(rf"\1 {_REDACTED}", text)
+    text = _SENSITIVE_KV_PATTERN.sub(rf"\1\2{_REDACTED}", text)
+    text = _EMAIL_PATTERN.sub("[REDACTED_EMAIL]", text)
+    return _PHONE_PATTERN.sub("[REDACTED_PHONE]", text)
+
+
+def _redact_value(value: object) -> object:
+    if isinstance(value, str):
+        return redact_text(value)
+    if isinstance(value, Mapping):
+        return redact_fields(value)
+    if isinstance(value, list | tuple):
+        return [_redact_value(item) for item in value]
+    return value
+
+
+def _redact_field(name: str, value: object) -> object:
+    if name.lower() in _SENSITIVE_FIELD_KEYS:
+        return _REDACTED
+    return _redact_value(value)
+
+
+def redact_fields(fields: Mapping[object, object]) -> dict[str, object]:
+    """Recursively mask sensitive keys and PII/secret patterns in structured log fields."""
+    return {str(key): _redact_field(str(key), value) for key, value in fields.items()}
+
+
+class RedactingFilter(logging.Filter):
+    """Scrub URL query strings, secrets, and PII from log messages and structured fields."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        record.msg = redact_text(record.getMessage())
+        record.args = None
+        fields = record.__dict__.get("fields")
+        if isinstance(fields, Mapping):
+            record.__dict__["fields"] = redact_fields(fields)
+        return True
 
 
 class JsonFormatter(logging.Formatter):
@@ -26,11 +105,11 @@ class JsonFormatter(logging.Formatter):
             "time": datetime.fromtimestamp(record.created, tz=UTC).isoformat(),
             "level": record.levelname,
             "logger": record.name,
-            "message": record.getMessage(),
+            "message": redact_text(record.getMessage()),
         }
-        fields = getattr(record, "fields", None)
-        if isinstance(fields, dict):
-            entry.update(fields)
+        fields = record.__dict__.get("fields")
+        if isinstance(fields, Mapping):
+            entry.update(redact_fields(fields))
         if record.exc_info and record.exc_info[0] is not None:
             entry["error"] = record.exc_info[0].__name__
         return json.dumps(entry, default=str)
@@ -46,17 +125,6 @@ class _AppHandler(logging.StreamHandler[TextIO]):
 SERVER_LOGGERS = ("uvicorn.access", "uvicorn.error")
 
 
-class _DropQueryStrings(logging.Filter):
-    """Cut the query string off every text argument of a server line, keeping the path."""
-
-    def filter(self, record: logging.LogRecord) -> bool:
-        if isinstance(record.args, tuple):
-            record.args = tuple(
-                arg.partition("?")[0] if isinstance(arg, str) else arg for arg in record.args
-            )
-        return True
-
-
 def configure_logging() -> None:
     """Keep the Voice Live SDK at INFO: at DEBUG it logs every received message, caller audio
     and transcripts included. Send the app's own INFO and up to standard error as JSON."""
@@ -64,6 +132,7 @@ def configure_logging() -> None:
     app = logging.getLogger(APP_LOGGER)
     if not any(isinstance(handler, _AppHandler) for handler in app.handlers):
         handler = _AppHandler()
+        handler.addFilter(RedactingFilter())
         handler.setFormatter(JsonFormatter())
         app.addHandler(handler)
     app.setLevel(logging.INFO)
@@ -72,5 +141,5 @@ def configure_logging() -> None:
     app.propagate = False
     for name in SERVER_LOGGERS:
         server = logging.getLogger(name)
-        if not any(isinstance(f, _DropQueryStrings) for f in server.filters):
-            server.addFilter(_DropQueryStrings())
+        if not any(isinstance(f, RedactingFilter) for f in server.filters):
+            server.addFilter(RedactingFilter())
