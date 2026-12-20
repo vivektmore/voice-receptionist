@@ -20,6 +20,13 @@ from receptionist.prompts import render_system_prompt
 from receptionist.voice_session import END_CALL_TOOL, TRANSFER_TOOL
 
 _SESSION_TOOLS = frozenset({TRANSFER_TOOL, END_CALL_TOOL})
+# Tools that change the clinic's records: a live call is judged on these, not on lookups.
+_WRITES = frozenset(
+    {"register_patient", "book_appointment", "move_appointment", "cancel_appointment"}
+)
+# Lines the call says only when the model did not speak first; either way is right live.
+_STAND_INS: frozenset[LineName | str] = frozenset({"TRANSFER_LINE", "GOODBYE_LINE"})
+_FIRST_SLOT = "${check_availability.slots.0.starts_at}"
 _REFUSALS = frozenset({TRANSFERRING, TAKE_A_MESSAGE})
 
 
@@ -50,19 +57,37 @@ class Observation:
     notes: list[str] = field(default_factory=list)
 
 
-def check(scenario: Scenario, seen: Observation, engine: Engine) -> list[str]:
-    """Every way the call differs from what the scenario expects."""
+def check(
+    scenario: Scenario, seen: Observation, engine: Engine, *, live: bool = False
+) -> list[str]:
+    """Every way the call differs from what the scenario expects.
+
+    A live model is free in how it gets there, so `live` judges results: the changes that
+    went through (not which lookups came before, or how the call was ended), any slot that
+    was offered (not only the first), and that a transferred caller was told so (by the model
+    or by the call's own line). Everything else is checked as offline.
+    """
     expect = scenario.expect
     failures: list[str] = list(seen.notes)
     names = [call.name for call in seen.calls]
-    if names != expect.tools_called:
+    if not live and names != expect.tools_called:
         failures.append(f"tools called: expected {expect.tools_called}, got {names}")
     statuses, audit_problem = _statuses(seen, engine)
     if audit_problem:
         failures.append(audit_problem)
-    if expect.statuses is not None and statuses != expect.statuses:
+    if live:
+        wanted_writes = _writes(expect.tools_called, expect.statuses or [])
+        writes = _changes_made(seen.calls, statuses)
+        if writes != wanted_writes:
+            failures.append(f"changes made: expected {wanted_writes}, got {writes}")
+        turns = sum(turn.speaker == "caller" for turn in seen.record.transcript)
+        most = scenario.live.max_caller_turns
+        if most is not None and turns > most:
+            failures.append(f"the caller had to speak {turns} times, expected at most {most}")
+    elif expect.statuses is not None and statuses != expect.statuses:
         failures.append(f"tool statuses: expected {expect.statuses}, got {statuses}")
-    if seen.record.handoff_reason != expect.handoff:
+    also_right = scenario.live.handoffs if live else []
+    if seen.record.handoff_reason not in (expect.handoff, *also_right):
         failures.append(f"handoff: expected {expect.handoff}, got {seen.record.handoff_reason}")
     rings = 1 if expect.handoff is not None else 0
     if seen.rings != rings:
@@ -70,9 +95,15 @@ def check(scenario: Scenario, seen: Observation, engine: Engine) -> list[str]:
     if seen.record.outcome != expect.outcome:
         failures.append(f"outcome: expected {expect.outcome}, got {seen.record.outcome}")
     lines = said_lines(seen.said)
-    if lines != expect.lines:
-        failures.append(f"fixed lines: expected {expect.lines}, got {lines}")
-    failures.extend(state_failures(expect.final_state, scenario, seen.refs, engine))
+    wanted_lines: list[LineName | str] = list(expect.lines)
+    if live:
+        lines = [line for line in lines if line not in _STAND_INS]
+        wanted_lines = [line for line in wanted_lines if line not in _STAND_INS]
+        if seen.record.outcome == "handed_off" and not _told(seen.record):
+            failures.append("the caller was not told of the transfer")
+    if lines != wanted_lines:
+        failures.append(f"fixed lines: expected {wanted_lines}, got {lines}")
+    failures.extend(state_failures(expect.final_state, scenario, seen.refs, engine, live=live))
     failures.extend(_results(scenario, seen.refs))
     agent_words = " ".join(turn.text for turn in seen.record.transcript if turn.speaker == "agent")
     for wanted in expect.agent_mentions:
@@ -89,6 +120,28 @@ def check(scenario: Scenario, seen: Observation, engine: Engine) -> list[str]:
     if seen.conflicts:
         failures.append(f"responses asked for while one was running: {seen.conflicts}")
     return failures
+
+
+def _writes(names: list[str], statuses: list[str]) -> list[str]:
+    """The tools that changed something, in order."""
+    pairs = zip(names, statuses, strict=False)
+    return [name for name, status in pairs if name in _WRITES and status == "ok"]
+
+
+def _changes_made(calls: list[ObservedCall], statuses: list[str]) -> list[str]:
+    """`_writes` of the agent's calls. A retry that returned the same result again (the
+    tools' idempotency keys) changed nothing more, so it is left out."""
+    made: list[tuple[str, dict[str, Any] | None]] = []
+    for call, status in zip(calls, statuses, strict=False):
+        change = (call.name, call.result)
+        if call.name in _WRITES and status == "ok" and change not in made:
+            made.append(change)
+    return [name for name, _ in made]
+
+
+def _told(record: CallRecord) -> bool:
+    """The agent's side said something after the caller's last words."""
+    return bool(record.transcript) and record.transcript[-1].speaker == "agent"
 
 
 def said_phrase(phrase: str, words: str) -> bool:
@@ -144,8 +197,11 @@ def _any_of(phrases: list[str]) -> str:
     return repr(phrases[0]) if len(phrases) == 1 else f"any of {phrases!r}"
 
 
-def state_failures(final: FinalState, scenario: Scenario, refs: Refs, engine: Engine) -> list[str]:
-    """Every way the database differs from `final`."""
+def state_failures(
+    final: FinalState, scenario: Scenario, refs: Refs, engine: Engine, *, live: bool = False
+) -> list[str]:
+    """Every way the database differs from `final`. Live, where `final` has the first slot
+    offered, any slot of the last offer is right."""
     failures = []
     if final.patient_count is not None:
         count = len(patient_ids(engine))
@@ -160,7 +216,11 @@ def state_failures(final: FinalState, scenario: Scenario, refs: Refs, engine: En
                 continue
             for index, (want, got) in enumerate(zip(expected, actual, strict=True)):
                 wanted: dict[str, Any] = {"type_code": want.type_code, "status": want.status}
-                if want.starts_at is not None:
+                if live and want.starts_at == _FIRST_SLOT:
+                    offered = [_moment(s["starts_at"]) for s in _offered(refs)]
+                    if got["starts_at"] not in offered:
+                        failures.append(f"{key} appointment {index}: a time never offered")
+                elif want.starts_at is not None:
                     wanted["starts_at"] = _moment(refs.resolve(want.starts_at))
                 for name, value in wanted.items():
                     if got[name] != value:
@@ -170,6 +230,11 @@ def state_failures(final: FinalState, scenario: Scenario, refs: Refs, engine: En
         except ScenarioError as exc:
             failures.append(f"{key}: {exc}")
     return failures
+
+
+def _offered(refs: Refs) -> list[dict[str, Any]]:
+    slots: list[dict[str, Any]] = refs.last("check_availability")["slots"]
+    return slots
 
 
 def _patient(key: str, scenario: Scenario, refs: Refs, engine: Engine) -> int:

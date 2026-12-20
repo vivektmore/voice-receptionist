@@ -44,6 +44,8 @@ def test_find_patient_matches_name_case_and_spacing_and_lists_upcoming(
     assert match.status == "found"
     assert match.patient_id == clinic.patient_id
     assert [appointment.appointment_id for appointment in match.upcoming] == [sooner, later]
+    assert match.next_step is not None  # a cancellation is previewed before any question
+    assert "cancel_appointment now without confirm_token" in match.next_step
 
 
 def test_find_patient_wrong_date_of_birth_is_not_found(
@@ -54,6 +56,7 @@ def test_find_patient_wrong_date_of_birth_is_not_found(
     match = find(engine, settings, request)
 
     assert (match.status, match.patient_id, match.upcoming) == ("not_found", None, [])
+    assert match.next_step is None
 
 
 def test_find_patient_ambiguous_without_phone(

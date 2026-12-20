@@ -38,8 +38,11 @@ waits `SILENCE_REPROMPT_SECONDS` for the caller. If nothing happens, the agent a
 ends with the outcome `caller_silent`, without ringing the front desk. Anything the caller
 says starts the count again, and a later silence is asked about again.
 
-The agent ends the call itself by calling `end_call` once it has said goodbye (after a
-message, or when the caller is done); the call then ends when its last words have played.
+The agent ends the call itself by calling `end_call` (after a message, or when the caller is
+done); the call says `GOODBYE_LINE` unless the model already spoke to the caller, and ends
+when its last words have played. If the model says goodbye without calling `end_call`, the
+call ends after `GOODBYE_SILENCE_SECONDS` of quiet instead of asking a caller who has
+finished whether they are still there.
 The call also ends when the caller hangs up, when the session ends, or at the hard stop.
 The voice session is closed on every way out, cancellation included.
 
@@ -113,6 +116,10 @@ CLOSING_LINE = (
     "I'm sorry, nobody at the front desk can take your call right now, and this call has "
     "reached its time limit. Please call us again later. Thank you for calling, goodbye."
 )
+GOODBYE_LINE = "Thank you for calling. Goodbye!"
+# How long the line stays open after the agent said goodbye without hanging up, so that a
+# caller with one more thing to say still can.
+GOODBYE_SILENCE_SECONDS = 3.0
 # A silent caller is asked once whether they are still there, then the call ends.
 SILENCE_REPROMPT_SECONDS = 8.0
 REPROMPT_LINE = "Are you still there?"
@@ -131,7 +138,7 @@ PCM16_BYTES_PER_SECOND = SAMPLE_RATE_HZ * 2  # mono
 TRANSFERRING = "The call is being transferred to the front desk; do not call any more tools."
 TAKE_A_MESSAGE = (
     "The front desk cannot take the call. Do not call any tool but end_call: take the "
-    "caller's name, callback number and reason, say goodbye, then call end_call."
+    "caller's name, callback number and reason, then call end_call."
 )
 TRANSFER_STARTED = {"status": "transferring"}
 CALL_ENDING = {"status": "ending"}
@@ -289,6 +296,12 @@ def _words(text: str) -> list[str]:
     return re.sub(r"[^a-z0-9 ]", "", text.lower()).split()
 
 
+def _is_goodbye(text: str) -> bool:
+    """The agent is parting ("You're welcome, goodbye!"), not asking something."""
+    parting = not {"goodbye", "bye"}.isdisjoint(_words(text))
+    return parting and not text.rstrip().endswith("?")
+
+
 def _exception_types(exc: BaseException) -> str:
     """The class names of an exception or of every exception in a group, never messages."""
     if isinstance(exc, BaseExceptionGroup):
@@ -427,7 +440,9 @@ class CallOrchestrator:
         self._caller_left = False
         self._session_over = False
         self._settled = False  # the call ends without a handoff; none can start now
-        self._end_requested = False  # the agent said goodbye and called `end_call`
+        self._end_requested = False  # the agent called `end_call`, or said goodbye and stopped
+        self._say_goodbye = False  # the agent hung up without a word to the caller
+        self._said_goodbye = False  # the agent's last words, with nothing from the caller since
         self._out_of_time = False  # past the time-limit handoff deadline
         self._upload_failed = False
         self._caller_silent = False  # ended after the caller stayed silent
@@ -599,6 +614,7 @@ class CallOrchestrator:
             return
         if self._handoff_reason is None:
             self._settled = True
+            await self._part()
             return
         if self._say_transfer_line:
             await self._speak(TRANSFER_LINE)
@@ -627,8 +643,14 @@ class CallOrchestrator:
                 lambda: self._session_over or self._end_requested or self._out_of_time
             )
             if self._session_over or self._end_requested:
+                await self._part()
                 return
         await self._speak(CLOSING_LINE)
+
+    async def _part(self) -> None:
+        """Say goodbye for an agent that hung up without speaking to the caller."""
+        if self._say_goodbye and not self._session_over:
+            await self._speak(GOODBYE_LINE)
 
     async def _pump_caller_audio(self, audio_in: AsyncIterator[bytes]) -> None:
         async for chunk in audio_in:
@@ -702,6 +724,7 @@ class CallOrchestrator:
             case SpeechStarted():
                 self._caller_turns += 1
                 self._caller_speaking = True
+                self._said_goodbye = False
                 self._responding = False  # the caller cut the running response off
                 self._muted = True
                 interrupted = self._agent_spoke
@@ -730,6 +753,7 @@ class CallOrchestrator:
             case AgentTranscript(text=text):
                 self._responding = False  # the transcript comes at the response's end
                 self._turn("agent", text)
+                self._said_goodbye = _is_goodbye(text)
                 if self._line and _words(text) == self._line:
                     self._line_heard = True
                     self._notify()
@@ -831,9 +855,12 @@ class CallOrchestrator:
         await self._reply(call.call_id, dict(TRANSFER_STARTED), respond=False)
 
     async def _end_call(self, call: FunctionCall) -> None:
-        """The agent has said goodbye: the call ends once its last words have played."""
+        """The agent hangs up: the call ends once its last words have played. The model is told
+        to call `end_call` before speaking, so the call says goodbye; when the model spoke to
+        the caller first anyway, that was its goodbye."""
         logger.info("Call %s: the agent ended the call", self._call_id)
         self._end_requested = True
+        self._say_goodbye = not self._agent_spoke
         await self._reply(call.call_id, dict(CALL_ENDING), respond=False)
         self._notify()
 
@@ -967,16 +994,22 @@ class CallOrchestrator:
 
     async def _watch_silence(self, seconds: float) -> None:
         """Ask a silent caller once whether they are still there; end the call after a
-        second silence. It stays idle once the call is ending or a handoff is decided, and
-        is cancelled with the call."""
+        second silence. After the agent's goodbye, a short silence ends it. It stays idle once
+        the call is ending or a handoff is decided, and is cancelled with the call."""
         asked_at: int | None = None  # how many turns the caller had begun when asked
         while True:
             await self._wait_until(self._quiet)
             await self._output.drained()
             if not self._quiet():
                 continue
-            if not await self._stays_quiet(seconds):
+            parting = self._said_goodbye
+            if not await self._stays_quiet(GOODBYE_SILENCE_SECONDS if parting else seconds):
                 continue
+            if parting:
+                logger.info("Call %s: the agent said goodbye; ending the call", self._call_id)
+                self._end_requested = True
+                self._notify()
+                return
             if asked_at != self._caller_turns:
                 asked_at = self._caller_turns
                 logger.info("Call %s: the caller is silent; asking again", self._call_id)

@@ -6,9 +6,12 @@ reference describes (version 2026-04-10, "conversation.item.create" and "respons
 https://learn.microsoft.com/azure/ai-services/speech-service/voice-live-api-reference-2026-04-10).
 Text needs no speech synthesis and keeps the caller's words exact; what it skips is speech
 recognition and turn detection on the caller's side, so latency here runs from the caller's
-text being sent to the agent's first audio. The model, its instructions, its tools, the call
+text being sent to the agent's first audio. With a caller model set (`harness.caller`), the
+first turn and any barge-in go as written and the rest are worded to what the agent said;
+without one, every turn goes as written. The model, its instructions, its tools, the call
 orchestrator and the clinic tools are the real ones, and each call is judged by the same
-checks as the offline run (only the offline-only audio checks are left out).
+checks as the offline run, except that it is free in how it gets there: see
+`checks.check`. A call the agent leaves open after the caller is done is a failure.
 
 The call greets the caller first, so the first turn, like every later one, waits until the
 agent has spoken and gone quiet; a turn spoken over the agent (`caller_interrupts`) goes as
@@ -34,6 +37,7 @@ import anyio
 from pydantic import ValidationError
 from sqlalchemy import Engine
 
+from harness.caller import Caller, Heard
 from harness.checks import Observation, ObservedCall, check
 from harness.database import OutsideHours, prepare
 from harness.scenario import GREETING_LINE, ErrorStep, Refs, Scenario, ScenarioError
@@ -66,6 +70,7 @@ QUIET_SECONDS = 1.5  # the agent has answered once it has been quiet this long
 TURN_TIMEOUT_SECONDS = 30.0
 END_TIMEOUT_SECONDS = 30.0  # after the last turn, for the agent to end the call
 POLL_SECONDS = 0.1
+MAX_CALLER_TURNS = 14
 NOTE_LIMIT = 160
 
 
@@ -93,6 +98,7 @@ class LiveRow:
     latencies_ms: list[int] = field(default_factory=list)
     cost_usd: Decimal | None = None
     skipped: str | None = None
+    conversation: list[str] = field(default_factory=list)
 
 
 def user_text_event(text: str) -> dict[str, Any]:
@@ -136,18 +142,21 @@ def overall_latency(rows: Sequence[LiveRow], pct: float) -> int | None:
     return nearest_rank([ms for row in rows if row.skipped is None for ms in row.latencies_ms], pct)
 
 
-def render_results(run_date: date, model: str, rows: Sequence[LiveRow]) -> str:
+def render_results(
+    run_date: date, model: str, rows: Sequence[LiveRow], *, caller_model: str | None = None
+) -> str:
     """The results file: a summary, then one table row per scenario."""
     ran = [row for row in rows if row.skipped is None]
     passed = sum(1 for row in ran if row.passed)
     turns = sum(len(row.latencies_ms) for row in ran)
     costs = [row.cost_usd for row in ran if row.cost_usd is not None]
+    by_caller = f" and worded by {_cell(caller_model)}" if caller_model else ""
     lines = [
         f"# Live scenario results, {run_date.isoformat()}",
         "",
         f"Model: {_cell(model)}. Each scenario ran once through Azure Voice Live, caller turns "
-        "sent as text, and was judged by the same checks as the offline run "
-        "(`uv run python evals/run.py --live`).",
+        f"sent as text{by_caller}, and was judged on what it did: the database afterwards, the "
+        "handoff, the outcome and what was said (`uv run python evals/run.py --live`).",
         "",
         f"- Passed: {passed} of {len(ran)} scenarios run"
         + (f" ({len(rows) - len(ran)} skipped)" if len(ran) < len(rows) else ""),
@@ -204,6 +213,8 @@ class LiveTextSession(AzureVoiceLiveSession):
         self.refs = refs
         self.calls: list[ObservedCall] = []
         self.said: list[str] = []
+        self.heard: list[Heard] = []
+        self.log: list[str] = []  # the conversation with its tool calls, for reading
         self.latencies_ms: list[int] = []
         self._injected: deque[VoiceEvent] = deque()
         self._sent_at: float | None = None
@@ -214,9 +225,11 @@ class LiveTextSession(AzureVoiceLiveSession):
 
     async def send_text(self, text: str, *, barge_in: bool = False) -> None:
         """Send a caller turn and ask for a response, cutting off a running one first."""
-        if barge_in:
-            # The call drops the agent's queued audio; the typed turn is then over at once.
-            self._injected.extend((SpeechStarted(), SpeechStopped()))
+        # A spoken turn starts and ends the caller's speech, which is how the call knows that
+        # what the agent said before belongs to an earlier turn.
+        self._injected.extend((SpeechStarted(), SpeechStopped()))
+        self.heard.append(Heard("caller", text))
+        self.log.append(f"CALLER: {text}")
         self._injected.append(UserTranscript(text, final=True))
         # Reset before sending: the service may start the new response before a send returns.
         self._fresh = self._replied = self._speaking = False
@@ -241,6 +254,7 @@ class LiveTextSession(AzureVoiceLiveSession):
         for call in self.calls:
             if call.call_id == call_id and call.result is None:
                 call.result = output
+                self.log.append(f"  RESULT {call.name}: {str(output)[:200]}")
                 self.refs.results.append((call.name, output))
 
     async def say(self, text: str) -> None:
@@ -250,12 +264,14 @@ class LiveTextSession(AzureVoiceLiveSession):
     async def agent_answered(self) -> None:
         """Wait until the agent has answered the last turn and been quiet for a while."""
         with anyio.move_on_after(TURN_TIMEOUT_SECONDS):
-            while not (self._replied and time.monotonic() - self._last_event_at > QUIET_SECONDS):
+            while not self._closed and not (
+                self._replied and time.monotonic() - self._last_event_at > QUIET_SECONDS
+            ):
                 await anyio.sleep(POLL_SECONDS)
 
     async def agent_speaking(self) -> None:
         with anyio.move_on_after(TURN_TIMEOUT_SECONDS):
-            while not self._speaking:
+            while not self._closed and not self._speaking:
                 await anyio.sleep(POLL_SECONDS)
 
     def _note(self, event: VoiceEvent) -> None:
@@ -272,11 +288,14 @@ class LiveTextSession(AzureVoiceLiveSession):
                     self._sent_at = None
                 if self._current():
                     self._speaking = True
-            case AgentTranscript():
+            case AgentTranscript(text=text):
+                self.heard.append(Heard("agent", text))
+                self.log.append(f"AGENT: {text}")
                 if self._current():
                     self._replied = True
             case FunctionCall(call_id=call_id, name=name, arguments=arguments):
                 self.calls.append(ObservedCall(call_id, name, arguments))
+                self.log.append(f"  CALL {name} {arguments}")
             case _:
                 pass
 
@@ -297,11 +316,12 @@ async def run_live(
     settings: Settings,
     *,
     connect: Connector | None = None,
+    caller: Caller | None = None,
 ) -> LiveRow:
     """Play one scenario through Voice Live and check it. Never raises (bar cancellation):
     an error or a timeout is a failed row naming the error's type."""
     try:
-        return await _run_live(scenario, engine, settings, connect)
+        return await _run_live(scenario, engine, settings, connect, caller)
     except Exception as exc:
         return LiveRow(scenario.name, passed=False, failures=[f"the run failed: {_kind(exc)}"])
 
@@ -314,7 +334,11 @@ def _kind(exc: BaseException) -> str:
 
 
 async def _run_live(
-    scenario: Scenario, engine: Engine, settings: Settings, connect: Connector | None
+    scenario: Scenario,
+    engine: Engine,
+    settings: Settings,
+    connect: Connector | None,
+    caller: Caller | None,
 ) -> LiveRow:
     refs = Refs()
     plan = live_plan(scenario, refs)
@@ -347,6 +371,7 @@ async def _run_live(
     hang_up = anyio.Event()
     finished = anyio.Event()
     records = []
+    notes: list[str] = []
     rings = 0
 
     async def caller_line() -> AsyncIterator[bytes]:
@@ -367,18 +392,35 @@ async def _run_live(
         finished.set()
 
     async def converse() -> None:
-        for turn in plan.turns:
-            if turn.barge_in:
+        lines = [turn.text for turn in plan.turns]
+        written = deque(plan.turns)
+        for number in range(MAX_CALLER_TURNS if lines else 0):
+            as_written = caller is None or number == 0 or (written and written[0].barge_in)
+            turn = written.popleft() if as_written and written else None
+            if turn is None and caller is None:
+                break
+            if turn is not None and turn.barge_in:
                 await session.agent_speaking()
             else:  # the first turn waits for the greeting
                 await session.agent_answered()
             if finished.is_set():
                 break
-            await session.send_text(turn.text, barge_in=turn.barge_in)
+            if turn is not None:
+                await session.send_text(turn.text, barge_in=turn.barge_in)
+                continue
+            assert caller is not None  # noqa: S101  (narrowed above)
+            reply = await caller.reply(lines, session.heard)
+            if finished.is_set():
+                break
+            await session.send_text(reply.say)
+            if reply.done:
+                break
         # A caller who never speaks is asked once, then the call ends: two silences.
         end_wait = END_TIMEOUT_SECONDS + (0 if plan.turns else 2 * SILENCE_REPROMPT_SECONDS)
         with anyio.move_on_after(end_wait):
             await finished.wait()
+        if not finished.is_set():
+            notes.append("the agent left the call open after the caller was done")
         hang_up.set()
 
     with anyio.fail_after(settings.max_call_seconds + END_TIMEOUT_SECONDS + 30.0):
@@ -393,12 +435,14 @@ async def _run_live(
         said=session.said,
         refs=refs,
         rings=rings,
+        notes=notes,
     )
-    failures = check(scenario, observation, engine)
+    failures = check(scenario, observation, engine, live=True)
     return LiveRow(
         scenario.name,
         passed=not failures,
         failures=failures,
         latencies_ms=session.latencies_ms,
         cost_usd=record.cost_usd,
+        conversation=session.log,
     )

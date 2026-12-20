@@ -13,7 +13,7 @@ from receptionist.clinic import CLINIC_TZ, hours_on
 from receptionist.db import AppointmentTypeCode, ProviderRole
 
 RuleResult = Literal[
-    "ok", "outside_hours", "beyond_horizon", "in_past", "within_24h", "unavailable"
+    "ok", "outside_hours", "beyond_horizon", "in_past", "within_24h", "unavailable", "day_passed"
 ]
 
 BOOKING_HORIZON = timedelta(weeks=8)

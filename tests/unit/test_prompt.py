@@ -5,6 +5,7 @@ from importlib.resources import files
 
 from receptionist.clinic import CLINIC_TZ, load_clinic, parse_clinic
 from receptionist.prompts import render_system_prompt
+from receptionist.voice_session import session_tools
 
 TODAY = date(2026, 12, 11)
 
@@ -157,3 +158,36 @@ def test_prompt_never_lets_the_agent_end_a_reply_on_a_promise() -> None:
     assert "call the tool in the same reply" in speaking
     assert "call book_appointment straight away" in booking
     assert "Never say an appointment is booked until book_appointment" in booking
+
+
+def test_prompt_asks_for_one_confirmation_of_a_change() -> None:
+    """On live calls the agent asked for a yes before the preview and again after it. The
+    preview changes nothing, so it comes first and its summary is the only question."""
+    prompt = render_system_prompt(load_clinic(), today=TODAY)
+    changing = prompt.split("# Moving or cancelling", 1)[1].split("\n# ", 1)[0]
+    booking = prompt.split("# Booking", 1)[1].split("\n# ", 1)[0]
+
+    assert "without asking the caller to confirm first" in changing
+    assert "Ask for that yes once only" in changing
+    assert "Only after a clear spoken yes" in changing
+    assert "is the caller's yes" in booking
+
+
+def test_prompt_has_the_agent_hang_up_without_announcing_it() -> None:
+    """On live calls the agent said goodbye and ended its reply there, so the line stayed
+    open. The call says goodbye itself, so end_call comes first."""
+    prompt = render_system_prompt(load_clinic(), today=TODAY)
+    ending = prompt.split("# Ending the call", 1)[1].split("\n# ", 1)[0]
+
+    assert "call end_call straight away, before saying anything" in ending
+    assert "the call itself says goodbye" in ending
+
+
+def test_tool_descriptions_agree_with_the_prompt() -> None:
+    tools = {tool["name"]: tool["description"] for tool in session_tools()}
+
+    assert "connecting them first" not in tools["transfer_to_front_desk"]
+    assert "the call itself tells the caller" in tools["transfer_to_front_desk"]
+    assert "the call itself says goodbye" in tools["end_call"]
+    for name in ("move_appointment", "cancel_appointment"):
+        assert "without asking the caller to confirm first" in tools[name]

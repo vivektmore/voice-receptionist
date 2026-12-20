@@ -213,8 +213,8 @@ def session_tools() -> list[FunctionSpec]:
         "description": (
             "Hand the call to the clinic's front desk. Use it when the caller mentions pain, "
             "swelling, bleeding or an injury (reason emergency, urgency urgent), asks for a "
-            "person (asked_for_person), or when you cannot help (cannot_help). Tell the "
-            "caller you are connecting them first."
+            "person (asked_for_person), or when you cannot help (cannot_help). Do not "
+            "announce it: the call itself tells the caller they are being transferred."
         ),
         "parameters": TransferRequest.model_json_schema(),
     }
@@ -222,8 +222,9 @@ def session_tools() -> list[FunctionSpec]:
         "type": "function",
         "name": END_CALL_TOOL,
         "description": (
-            "End the call. Use it only after you have said goodbye to the caller: when they "
-            "have nothing more to ask, or after taking a message for the front desk."
+            "Hang up. Use it as soon as the caller has nothing more to ask or says goodbye, or "
+            "after taking a message for the front desk. Do not say goodbye first: the call "
+            "itself says goodbye."
         ),
         "parameters": {"type": "object", "properties": {}, "additionalProperties": False},
     }

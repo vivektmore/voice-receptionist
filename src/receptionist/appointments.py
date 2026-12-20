@@ -44,6 +44,8 @@ def availability(session: Session, req: AvailabilityRequest, now: datetime) -> l
     """Up to five free slots on `req.day`, nearest first; if it has none, slots from the
     next three days that have any, never beyond the booking horizon."""
     today = now.astimezone(CLINIC_TZ).date()
+    if req.day < now.astimezone(CLINIC_TZ).date():
+        raise RuleViolation("day_passed")
     last_day = (now + scheduling.BOOKING_HORIZON).astimezone(CLINIC_TZ).date()
     roster = _roster(session)
     booked = _booked(session, _midnight(req.day), _midnight(last_day + timedelta(days=1)))

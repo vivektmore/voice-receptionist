@@ -10,6 +10,7 @@ _RULE_MESSAGES: dict[RuleResult, str] = {
     "outside_hours": "That time is outside clinic hours.",
     "beyond_horizon": "Appointments can be booked at most eight weeks ahead.",
     "in_past": "That time has already passed.",
+    "day_passed": "That date has already passed. The caller means one to come: check its year.",
     "within_24h": "Appointments less than 24 hours away can only be changed by the front desk.",
     "unavailable": "That time is not available.",
 }

@@ -2,6 +2,7 @@
 
 from datetime import date, timedelta
 
+import pytest
 from sqlalchemy import Engine
 from tool_support import (
     NOW,
@@ -14,6 +15,7 @@ from tool_support import (
 )
 
 from receptionist.config import Settings
+from receptionist.errors import RuleViolation
 from receptionist.models import (
     AvailabilityRequest,
 )
@@ -74,3 +76,14 @@ def test_check_availability_never_offers_beyond_horizon(
     assert all(slot.starts_at <= NOW + timedelta(weeks=8) for slot in slots)
     beyond = AvailabilityRequest(type_code="checkup", day=last_day + timedelta(days=1))
     assert availability(engine, settings, beyond) == []
+
+
+def test_check_availability_refuses_a_day_that_has_passed(
+    engine: Engine, settings: Settings, clinic: Clinic
+) -> None:
+    """A live model gave "February 28" this year's date in December; it was offered the next
+    open days as if the caller had asked for a date to come."""
+    yesterday = NOW.date() - timedelta(days=1)
+
+    with pytest.raises(RuleViolation, match=r"already passed.*check its year"):
+        availability(engine, settings, AvailabilityRequest(type_code="checkup", day=yesterday))
