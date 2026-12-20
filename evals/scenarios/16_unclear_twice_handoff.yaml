@@ -4,12 +4,14 @@ description: >
   what it has is the repeated-failure rule: the same tool failing twice forces a handoff.
   Here the agent passes what it heard, a date of birth that is not a date, to find_patient
   twice; both calls fail as invalid arguments, so the call says the transfer line and
-  hands off. A live model may instead transfer by itself (cannot_help), which this
-  scenario counts as a different flow.
+  hands off. A live model is told to transfer by itself (cannot_help) when it still cannot
+  understand after asking twice, which counts live as well.
 caller_turns:
   - "Hi, um, I need to... the thing, for my, uh..."
   - "It's Rhea, uh, Thrn... born nineteen eighty... something, the fourth."
   - "Rhea... the fourth of... eighty..."
+live:
+  handoffs: [cannot_help]
 script:
   - caller
   - agent: "I'm sorry, I didn't catch that. Could you tell me your full name and date of birth?"

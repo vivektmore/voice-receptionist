@@ -1,0 +1,22 @@
+name: goodbye_without_hanging_up
+description: >
+  The agent says goodbye but never calls end_call. The call ends by itself after
+  GOODBYE_SILENCE_SECONDS (3 s) of quiet, instead of asking a caller who has finished
+  whether they are still there.
+caller_turns:
+  - "Do you accept the Swanvik Dental HMO plan?"
+  - "Great, thanks. Bye!"
+live:
+  skip: "A live model can't be made to forget end_call on demand; the offline run covers it."
+script:
+  - caller
+  - agent: "Yes, we accept the Swanvik Dental HMO plan."
+  - caller
+  - agent: "You're welcome. Goodbye!"
+  - silence: 4
+expect:
+  tools_called: []
+  statuses: []
+  lines: [GREETING_LINE]
+  handoff: null
+  outcome: completed

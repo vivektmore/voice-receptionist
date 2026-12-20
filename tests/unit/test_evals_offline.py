@@ -28,7 +28,7 @@ from receptionist.clinic import CLINIC_TZ
 
 pytestmark = pytest.mark.anyio
 
-EXPECTED_SCENARIOS = 19
+EXPECTED_SCENARIOS = 20
 
 
 @pytest.fixture(scope="module")
@@ -157,7 +157,7 @@ async def test_saying_yes_to_a_plan_not_accepted_fails(engine: Engine) -> None:
     assert result.failures == [
         "the agent never said any of ['not accept', \"don't accept\", 'do not accept', "
         "'not one of', \"isn't one of\", \"don't take\", 'do not take']",
-        "the agent said 'we accept'",
+        "the agent said 'we accept northgate'",
         "the agent said 'yes, we'",
     ]
 

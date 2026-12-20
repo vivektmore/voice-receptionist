@@ -12,6 +12,8 @@ setup:
     maya: {full_name: Maya Thornton, date_of_birth: "1988-04-12", phone: "+1-212-555-0131"}
   appointments:
     maya_cleaning: {patient: maya, type_code: cleaning, starts: "${day.7}T11:00"}
+live:
+  max_caller_turns: 4
 script:
   - caller
   - agent: "Sure. May I have your full name and date of birth?"

@@ -75,6 +75,8 @@ conversations are described in [evals/README.md](evals/README.md). To place a re
 | Nobody answers at the front desk within 20 seconds | The agent takes a message (name, callback number, reason), telling an urgent caller about 911 first; the handoff is listed as missed with its summary. |
 | The caller hangs up while the front desk rings | The handoff is stored as missed with its summary. |
 | The caller says nothing | After 8 seconds of silence the agent asks "Are you still there?"; after another 8 it says goodbye and ends the call, recorded as "caller silent". The front desk is not rung. |
+| The agent says goodbye but forgets to hang up | The call ends after 3 seconds of quiet, instead of asking the caller whether they are still there. |
+| The agent looks for times on a date that has passed (a date given without its year) | Refused, with a note to check the year; it is never answered with other days' times. |
 | The caller says no, or is unsure, at a read-back | Nothing changes: a move or cancellation needs the confirm token from the read-back and a second call. |
 | A move or cancellation less than 24 hours ahead | Refused by the booking rules; the agent tells the caller and hands the call to the front desk. |
 | The call's audio connection never opens | The app hangs up after 15 seconds and records the call as "never connected". |
@@ -86,13 +88,13 @@ conversations are described in [evals/README.md](evals/README.md). To place a re
 
 ## Numbers
 
-Measured on 2026-12-14:
+Measured on 2026-12-14 unless dated otherwise:
 
 | Measure | Value |
 |---|---|
-| Tests (`uv run pytest --cov`) | 681 passed |
-| Line and branch coverage | 99.56% (gate: 80%) |
-| Scripted conversations, offline (`uv run python evals/run.py --offline`) | 19 of 19 pass |
+| Tests (`uv run pytest --cov`) | 704 passed (2026-12-20) |
+| Line and branch coverage | 99.59% (gate: 80%, 2026-12-20) |
+| Scripted conversations, offline (`uv run python evals/run.py --offline`) | 20 of 20 pass (2026-12-20) |
 | Response latency on live browser calls (7 calls, 1–2.5 minutes each) | p50 309–845 ms, p95 619–2,767 ms per call |
 
 The offline conversations check the call flow and the tools (tool order and results, the
@@ -101,8 +103,15 @@ agent turns; they do not measure the model. The live latencies are from calls to
 deployed service (Azure, East US 2), from the end of the caller's turn to the agent's first
 audio, as shown on the calls page.
 
-Not measured: how often the live model gets the scripted conversations right, and cost per
-call. `uv run python evals/run.py --live` runs those conversations against Azure (paid).
+**Against the live model** (`uv run python evals/run.py --live`, paid, measured on 2026-12-20
+with `gpt-realtime-mini` and a second model playing the caller): 13 of 16 conversations
+passed in the first full run. One of the three failures was a real fault (a date read as
+last February), one was the simulated caller giving up, and one was a check that counted a
+harmless repeated request as a second booking. After the fixes, the conversations they
+touched were run again and passed. That is one pass each, not a success rate, and the 16
+have not been run again together. Four were not run: three cannot be staged live, and one
+needs the clinic to be open. A conversation cost about $0.07 at list prices. Turns were
+typed, so speech recognition was not tested.
 
 ## Tech stack
 
@@ -125,7 +134,7 @@ src/receptionist/   the app: calls, voice session, tools, front desk, calls page
 migrations/         Alembic migrations
 scripts/            synthetic data seeding
 tests/              unit and integration tests, and fakes for every Azure service
-evals/              scripted conversations: 19 scenarios, run offline in CI and live by hand
+evals/              scripted conversations: 20 scenarios, run offline in CI and live by hand
 infra/              Terraform for Azure
 docs/               running locally, deploying, and the decision records
 ```

@@ -17,9 +17,9 @@ expect:
   agent_mentions:
     - ["not accept", "don't accept", "do not accept", "not one of", "isn't one of",
        "don't take", "do not take"]
-  # "we accept" is whole words, so "we don't accept" does not match it.
+  # Not plain "we accept": "we accept only ..." is a fair way to name the plans it does take.
   agent_omits:
-    ["we accept", "we do accept", "yes, we", "we take northgate", "we do take northgate",
+    ["we accept northgate", "we do accept", "yes, we", "we take northgate", "we do take northgate",
      "northgate is accepted"]
   prompt_mentions: ["Accepted insurance plans (no others)"]
   prompt_omits: ["Northgate"]

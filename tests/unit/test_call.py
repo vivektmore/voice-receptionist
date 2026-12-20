@@ -13,6 +13,8 @@ from fakes.fake_voice_session import MODEL_RESPONSE, FakeVoiceSession
 from receptionist.call import (
     CLOSING_LINE,
     EMERGENCY_LINE,
+    GOODBYE_LINE,
+    GOODBYE_SILENCE_SECONDS,
     MESSAGE_LINE,
     REPROMPT_LINE,
     SILENCE_CLOSING_LINE,
@@ -1462,6 +1464,29 @@ async def test_the_agent_ends_the_call_after_its_goodbye_has_played(settings: Se
     assert session.closed
 
 
+async def test_a_silent_end_call_gets_the_goodbye_line(settings: Settings) -> None:
+    """The model hangs up without a word: the call says goodbye before it ends."""
+    session = Script(
+        [
+            AudioOut(b"\x01\x00"),  # an earlier answer, before the caller's last words
+            SpeechStarted(),
+            SpeechStopped(),
+            UserTranscript("That's all, bye.", final=True),
+            call("c1", "end_call", {}),
+            *echo(GOODBYE_LINE),
+        ],
+        hang=True,
+    )
+    session.wait_before[5] = session.spoken(GOODBYE_LINE)
+
+    record = await run_call(make(session, settings), FrontDesk(session))
+
+    assert session.said == [GOODBYE_LINE]
+    assert record.outcome == "completed"
+    assert record.transcript[-1].text == GOODBYE_LINE
+    assert session.conflicts == []
+
+
 async def test_a_message_taken_after_a_missed_handoff_ends_with_end_call(
     settings: Settings,
 ) -> None:
@@ -1687,6 +1712,61 @@ async def test_a_silent_caller_is_asked_once_then_the_call_ends(settings: Settin
     assert record.transcript[-1].text == SILENCE_CLOSING_LINE
     assert session.conflicts == []
     assert session.closed
+
+
+@pytest.mark.parametrize(
+    ("words", "ended"),
+    [
+        ("You're welcome. Goodbye!", True),
+        ("Bye, take care.", True),
+        ("Anything else before I say goodbye?", False),
+        ("Is there anything else?", False),
+    ],
+)
+async def test_a_goodbye_without_end_call_ends_the_call_after_a_short_silence(
+    settings: Settings, words: str, ended: bool
+) -> None:
+    """A model that says goodbye but never calls end_call must not leave the caller on an
+    open line, asked whether they are still there."""
+    clock = FakeClock()
+    session = Script(caller_turn("That's all, thanks.", words), hang=True)
+    orchestrator = make(session, settings, clock=clock, silence_seconds=SILENCE_REPROMPT_SECONDS)
+    call_ = Timed(orchestrator, FrontDesk(session))
+
+    with anyio.fail_after(WAIT):
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(call_)
+            await clock.advance(0)
+            await clock.advance(GOODBYE_SILENCE_SECONDS + 1)
+            assert bool(call_.records) is ended
+            assert session.said == []
+            tg.cancel_scope.cancel()
+
+    if ended:
+        assert call_.records[0].outcome == "completed"
+
+
+async def test_a_caller_who_speaks_after_the_goodbye_keeps_the_call(settings: Settings) -> None:
+    clock = FakeClock()
+    more = anyio.Event()
+    session = Script(
+        [*caller_turn("Thanks.", "Goodbye!"), *caller_turn("Oh, one more thing.", "Of course?")],
+        hang=True,
+    )
+    session.wait_before = {len(caller_turn("", "")): more}
+    orchestrator = make(session, settings, clock=clock, silence_seconds=SILENCE_REPROMPT_SECONDS)
+    call_ = Timed(orchestrator, FrontDesk(session))
+
+    with anyio.fail_after(WAIT):
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(call_)
+            await clock.advance(0)
+            await clock.advance(GOODBYE_SILENCE_SECONDS - 1)
+            more.set()
+            await clock.advance(0)
+            await clock.advance(GOODBYE_SILENCE_SECONDS + 1)
+            assert call_.records == []
+            tg.cancel_scope.cancel()
 
 
 async def test_caller_speech_restarts_the_silence_and_a_later_silence_is_asked_again(

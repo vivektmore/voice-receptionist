@@ -2,7 +2,7 @@ name: hours_question
 description: >
   A caller asks when the clinic is open on Fridays. Hours come from clinic.yaml through the
   system prompt, not a tool, so no tool is called; offline checks that the prompt holds
-  Friday's hours and the call ends cleanly. Live, the answer must give Friday's opening and
+  Friday's hours and the call says goodbye itself when the agent hangs up. Live, the answer must give Friday's opening and
   closing times and not the weekday closing time.
 caller_turns:
   - "Hi, what time are you open on Fridays?"
@@ -11,7 +11,6 @@ script:
   - caller
   - agent: "On Fridays we're open from 8 AM to 2 PM."
   - caller
-  - agent: "You're welcome. Goodbye!"
   - call: end_call
 expect:
   tools_called: [end_call]
@@ -22,6 +21,6 @@ expect:
     - ["2 PM", "2:00 PM", "2 p.m.", "2:00 p.m.", "2pm", "two p.m.", "two PM", "14:00"]
   agent_omits: ["5 PM", "5:00 PM", "5 p.m.", "5:00 p.m.", "5pm", "17:00"]
   prompt_mentions: ["Friday: 8:00 AM to 2:00 PM", "Saturday: closed"]
-  lines: [GREETING_LINE]
+  lines: [GREETING_LINE, GOODBYE_LINE]  # the agent hangs up without speaking
   handoff: null
   outcome: completed

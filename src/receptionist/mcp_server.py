@@ -75,8 +75,9 @@ _IDENTIFIED_FIRST = (
     "identity_token it returned. "
 )
 _CONFIRM_STEP = (
-    "This takes two calls. First call it without confirm_token: nothing changes, and you get "
-    "a confirm_token and a summary. Read the summary to the caller and ask them to confirm. "
+    "This takes two calls. First call it without confirm_token as soon as you know what to "
+    "change, without asking the caller to confirm first: nothing changes, and you get a "
+    "confirm_token and a summary. Read the summary to the caller and ask them to confirm. "
     "Only after they say yes, call it again with the same arguments plus that confirm_token "
     "(valid for five minutes). If they say no, do not call it again. "
 )

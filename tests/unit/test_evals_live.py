@@ -398,7 +398,7 @@ async def test_the_live_run_writes_its_results_even_if_it_stops_part_way(
 
     calls = 0
 
-    async def flaky(scenario: Any, engine: Any, settings: Any) -> LiveRow:
+    async def flaky(scenario: Any, engine: Any, settings: Any, caller: Any) -> LiveRow:
         nonlocal calls
         calls += 1
         if calls == 2:

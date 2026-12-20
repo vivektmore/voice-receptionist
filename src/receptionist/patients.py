@@ -24,6 +24,11 @@ from receptionist.models import (
 )
 
 PATIENT_LOCK = 4_102
+CANCEL_NEXT = (
+    "If the caller asked to cancel and it is clear which visit, do not speak yet: call "
+    "cancel_appointment now without confirm_token. It cancels nothing; it returns the summary "
+    "to read out and confirm once."
+)
 
 
 def find(
@@ -43,11 +48,13 @@ def find(
             return PatientMatch(status="ambiguous")
         candidates = by_phone
     patient = candidates[0]
+    upcoming = appointments.upcoming(session, patient.id, now)
     return PatientMatch(
         status="found",
         patient_id=patient.id,
         identity_token=identity.issue(settings.access_key, patient.id, call_id, now),
-        upcoming=appointments.upcoming(session, patient.id, now),
+        upcoming=upcoming,
+        next_step=CANCEL_NEXT if upcoming else None,
     )
 
 

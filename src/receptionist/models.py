@@ -110,12 +110,15 @@ class AppointmentOut(_Model):
 
 class PatientMatch(_Model):
     """`patient_id`, `identity_token` and `upcoming` are set only when exactly one patient
-    matches. Pass the token with that patient_id to book, move or cancel in this call."""
+    matches. Pass the token with that patient_id to book, move or cancel in this call.
+    `next_step` is for the model: with visits to change, it would otherwise ask the caller to
+    confirm before the preview and again after it, whatever the prompt says."""
 
     status: Literal["found", "not_found", "ambiguous"]
     patient_id: int | None = None
     identity_token: str | None = None
     upcoming: list[AppointmentOut] = []
+    next_step: str | None = None
 
 
 class PatientOut(_Model):

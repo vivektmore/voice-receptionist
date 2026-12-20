@@ -38,6 +38,7 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 from receptionist.call import (
     CLOSING_LINE,
     EMERGENCY_LINE,
+    GOODBYE_LINE,
     MESSAGE_LINE,
     REPROMPT_LINE,
     SILENCE_CLOSING_LINE,
@@ -59,6 +60,7 @@ type LineName = Literal[
     "CLOSING_LINE",
     "REPROMPT_LINE",
     "SILENCE_CLOSING_LINE",
+    "GOODBYE_LINE",
 ]
 LINES: dict[LineName, str] = {
     "GREETING_LINE": GREETING_LINE,
@@ -68,6 +70,7 @@ LINES: dict[LineName, str] = {
     "CLOSING_LINE": CLOSING_LINE,
     "REPROMPT_LINE": REPROMPT_LINE,
     "SILENCE_CLOSING_LINE": SILENCE_CLOSING_LINE,
+    "GOODBYE_LINE": GOODBYE_LINE,
 }
 # When an offline run's call starts: this time on the next day the clinic is open.
 OFFLINE_START = time(9, 0)
@@ -255,9 +258,13 @@ class Expect(_Spec):
 
 
 class LiveOptions(_Spec):
-    """`skip`: why the live run cannot play this scenario (it is still run offline)."""
+    """`skip`: why the live run cannot play this scenario (it is still run offline).
+    `handoffs`: other handoff reasons that are right for a live model. `max_caller_turns`:
+    how often the caller may have to speak; one more means they were asked to confirm twice."""
 
     skip: str | None = None
+    handoffs: list[HandoffName] = []
+    max_caller_turns: int | None = None
 
 
 class SettingsOverrides(_Spec):
