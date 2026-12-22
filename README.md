@@ -12,6 +12,8 @@ front desk to ring is shown at 3× speed.*
 
 ▶ **[Watch the 4-minute walkthrough](https://youtu.be/uwOzZGRUCAo)**: the full live call, then how it works, what breaks and how it is handled, and the numbers. The hosted service is private, so the recording stands in for a live link.
 
+**Jump to:** [Architecture](#architecture) · [Quick start](#quick-start) · [Production readiness](#production-readiness) · [Hire me](https://www.upwork.com/freelancers/~01415381fb8bfbf8bb)
+
 ## What it does
 
 - **Books, moves and cancels appointments in one spoken conversation.** It checks the
