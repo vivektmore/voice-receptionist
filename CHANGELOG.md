@@ -6,23 +6,20 @@ All notable changes to this project are listed here. The format follows [Keep a 
 
 ### Added
 
-- Add kill switch, rate limit, CodeQL, SBOM and security policy
+- Kill switch, rate limit, CodeQL, SBOM and security policy (#28)
 - Email the owner when calls fail (#26)
 
 ### Fixed
 
+- Write server errors as JSON so the failure alert sees them (#27)
 - Check the database in /health and add /live (#23)
 
 ### Documentation
 
-- Show code scanning, SBOM, security policy, kill switch and rate limit in the readiness table
+- Merge the two production sections into one
 - Add Upwork link to the hire section (#25)
 - Add production readiness table and operations guide (#24)
 - Compress the README GIF so the page loads faster (#22)
-
-### Maintenance
-
-- Expect the automation field in the MCP health check
 
 ## [1.0.1] - 2026-12-20
 
