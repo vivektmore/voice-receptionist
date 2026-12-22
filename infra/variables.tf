@@ -51,7 +51,7 @@ variable "allowed_caller_numbers" {
 }
 
 variable "budget_alert_email" {
-  description = "Where the resource group's budget alerts are sent."
+  description = "Where budget alerts and failure alerts are sent."
   type        = string
   sensitive   = true
 }

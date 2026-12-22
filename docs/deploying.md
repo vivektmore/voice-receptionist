@@ -21,6 +21,7 @@ One resource group, `rg-voice-receptionist`, tagged `project=voice-receptionist`
 | Foundry (AI Services) resource | Voice Live. Its models are fully managed, so no model deployment. |
 | Storage account with a private `recordings` container | Recordings. Shared keys are off; the app's identity has Storage Blob Data Contributor on the container. |
 | Storage account with a `pgdata` file share | The database files. |
+| Log alert and action group | An email when a call fails or the app logs an error ([operations.md](operations.md), "Alerts"). |
 | Budget | Emails at 50% and 100% of `monthly_budget_amount`, which you set in your billing currency. |
 
 Globally unique names get a random suffix, so `terraform output` is the place to read them.
@@ -34,6 +35,7 @@ Globally unique names get a random suffix, so `terraform output` is the place to
   monthly fee plus per-minute charges for a phone number.
 - **Storage**: recordings, the database share and their transactions.
 - **Log Analytics**: per GB ingested, capped at 0.5 GB a day.
+- **Failure alert**: a monthly charge for a log rule that runs every 15 minutes.
 - **Event Grid**: per event delivered.
 - GHCR images of a public repository and the budget itself are free.
 
