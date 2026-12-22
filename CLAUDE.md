@@ -44,6 +44,7 @@ Swanvik Dental Studio is a fictional dental clinic used as the reference busines
 - The front desk (`front_desk.py`) is rung in with Add Participant; Call Automation's invitation timeout decides a miss, the app's clock is only a backstop. The agent ends a call with the `end_call` session tool, called before speaking: the call says `GOODBYE_LINE` itself. A goodbye without `end_call` ends the call after `GOODBYE_SILENCE_SECONDS`.
 - Scripted conversations check the call flow and tools against scripted agent turns, not the model. Expect the slot the caller accepted and the day they asked for, never the tested tool's own output. A new call behaviour gets a scenario.
 - Logs carry ids, tool names, reasons, counts and timings: never caller text, names, numbers, argument values or transcript text.
+- `/health` checks the database (startup probe, Docker, deploys); `/live` does not (liveness probe), because failing it restarts the app and drops the calls in progress.
 - Calls in progress live in one process's memory: one replica only (`max_replicas = 1`).
 
 ## Don'ts
