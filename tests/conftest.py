@@ -5,7 +5,7 @@ from pathlib import Path
 import pytest
 
 from receptionist.config import Settings
-from receptionist.log_setup import APP_LOGGER
+from receptionist.log_setup import APP_LOGGER, SERVER_LOGGERS
 
 REQUIRED_ENV = {
     "DATABASE_URL": "postgresql+psycopg://receptionist:receptionist@localhost:5432/receptionist",
@@ -52,11 +52,14 @@ def anyio_backend() -> str:
 
 @pytest.fixture(autouse=True)
 def app_logger() -> Iterator[logging.Logger]:
-    """The app's logger as it was, after each test: a test that configures logging (through
-    an entry point) would otherwise stop `caplog`, on the root logger, hearing later tests."""
+    """The app's and server's loggers as they were, after each test: a test that configures
+    logging (through an entry point) would otherwise stop `caplog`, on the root logger, hearing
+    later tests."""
     app = logging.getLogger(APP_LOGGER)
-    handlers, level, propagate = list(app.handlers), app.level, app.propagate
+    loggers = [app, *(logging.getLogger(name) for name in SERVER_LOGGERS)]
+    before = [(log, list(log.handlers), log.level, log.propagate) for log in loggers]
     yield app
-    app.handlers[:] = handlers
-    app.setLevel(level)
-    app.propagate = propagate
+    for log, handlers, level, propagate in before:
+        log.handlers[:] = handlers
+        log.setLevel(level)
+        log.propagate = propagate

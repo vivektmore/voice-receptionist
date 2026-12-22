@@ -5,6 +5,7 @@ The app's own loggers (`receptionist.*`) write one JSON object per line to stand
 `extra={"fields": {...}}` (the calls log's line for each finished call). They do not
 propagate to the root logger, so a host's own handler never writes them twice. The Azure SDKs'
 loggers are left at Python's default, warnings and up, so request URLs never reach the log.
+uvicorn's request and error lines are written the same way.
 Both the app's handler and uvicorn's server loggers scrub URL query strings, secrets, and PII
 (emails, phone numbers, and sensitive structured fields) before emitting.
 """
@@ -139,7 +140,15 @@ def configure_logging() -> None:
     # The app's handler writes its lines; a host's root handler (uvicorn's, say) must not
     # write them a second time.
     app.propagate = False
+    # The server's lines go out through a JSON handler too. uvicorn's own would print a crashed
+    # request as plain text, which the failure alert in infra/main.tf can't read, with the
+    # exception's message; and its access formatter fails on a line the filter has scrubbed.
     for name in SERVER_LOGGERS:
         server = logging.getLogger(name)
         if not any(isinstance(f, RedactingFilter) for f in server.filters):
             server.addFilter(RedactingFilter())
+        if not any(isinstance(h, _AppHandler) for h in server.handlers):
+            json_handler = _AppHandler()
+            json_handler.setFormatter(JsonFormatter())
+            server.handlers = [json_handler]
+        server.propagate = False
