@@ -191,9 +191,17 @@ class AuditLog(Base):
     result_status: Mapped[str] = mapped_column(String(32))
 
 
+# Bounds the wait for a database that does not answer.
+CONNECT_TIMEOUT_SECONDS = 5
+
+
 def make_engine(settings: Settings) -> Engine:
     """Create the engine for the configured database; connects lazily, not at import."""
-    return create_engine(settings.database_url, pool_pre_ping=True)
+    return create_engine(
+        settings.database_url,
+        pool_pre_ping=True,
+        connect_args={"connect_timeout": CONNECT_TIMEOUT_SECONDS},
+    )
 
 
 @contextmanager
