@@ -321,7 +321,7 @@ def test_http_transport_requires_access_key(engine: Engine, settings: Settings) 
     for response in (missing, wrong, not_bearer):
         assert response.status_code == 401
         assert response.headers["www-authenticate"] == "Bearer"
-    assert http.get("/health").json() == {"status": "ok"}
+    assert http.get("/health").json() == {"status": "ok", "automation": "on"}
 
 
 @pytest.mark.parametrize("configured", ["", "   "])
