@@ -41,7 +41,14 @@ reach) is built and tested against simulated call events.
 | **Observability** | Each call's outcome, latency and transcript on a calls page; an email when a call fails; JSON logs without personal data; an audit row for every clinic tool call | [`calls_log.py`](src/receptionist/calls_log.py), [`log_setup.py`](src/receptionist/log_setup.py) |
 | **Scalability** | Scales to zero when idle and up to **one replica**, by design: calls live in that process's memory. Growing past it needs shared call state and a managed database | [One replica only](docs/running-locally.md#one-replica-only), [Next steps](#possible-next-steps) |
 | **Maintainability** | Strict types, over 700 tests, scripted conversations on every pull request, and a record of each major decision | [Numbers](#numbers), [Design decisions](#design-decisions) |
-| **Operational ownership** | A kill switch pauses the automation without a redeploy; a guide for health checks, logs, common faults, rollback and key changes; releases wait for CI; failure and budget alerts | [Operating the service](docs/operations.md), [`deploy.yml`](.github/workflows/deploy.yml) |
+| **Operational ownership** | A kill switch pauses the automation without a redeploy; a guide for health checks, logs, common faults, rollback and key changes; releases wait for CI; failure and budget alerts | [Operating the service](docs/operations.md), [Kill switch](docs/operations.md#pause-automation-kill-switch), [`deploy.yml`](.github/workflows/deploy.yml) |
+
+Also in place:
+
+- **Log redaction:** query strings, tokens, emails, phone numbers and API keys are removed before a log line is written ([`test_log_setup.py`](tests/unit/test_log_setup.py)).
+- **Call rules in code:** the 24-hour change policy, silence reprompts, call time limits and the front desk handoff don't depend on the voice model.
+- **CI on every pull request:** ruff, `mypy --strict`, pytest with an 80% coverage floor on real Postgres, 20 scripted conversations ([`evals/run.py`](evals/run.py)), gitleaks, pip-audit, a banned-word check, a Trivy image scan and Terraform checks ([`ci.yml`](.github/workflows/ci.yml)).
+- **Keyless Azure delivery:** Terraform with a committed provider lockfile and separate migration and seed jobs ([`infra/`](infra/)); deploys sign in to Azure with OIDC and check `/health` on the new revision ([`deploy.yml`](.github/workflows/deploy.yml)).
 
 ## Architecture
 
@@ -183,14 +190,6 @@ Left out on purpose, to keep the scope to one clinic's receptionist:
   stay until deleted. Before real use, agree a retention period with the clinic (for example
   90 days for recordings, in line with GDPR or India's DPDP Act and any health-record rules
   that apply) and add a scheduled purge, with a Blob Storage lifecycle rule for recordings.
-
-## Production & engineering standards
-
-- **Privacy-safe logging & secret hygiene:** Log filters ([`log_setup.py`](src/receptionist/log_setup.py)) strip query strings and tokens from HTTP/WebSocket access logs and redact emails, phone numbers, bearer tokens, and API keys before emission, verified by unit tests ([`test_log_setup.py`](tests/unit/test_log_setup.py)).
-- **Deterministic call-flow & booking guardrails:** Two-step confirmation tokens for moves/cancellations, the 24-hour change policy, silence reprompting, call time caps, per-purpose signed callback/media verification, and front-desk handoff rules are enforced in code rather than relying on the voice model alone.
-- **Automated quality gates & scripted evals:** Every pull request runs `ruff`, `mypy --strict`, `pytest --cov` (`>= 80%` gate with Testcontainers Postgres), 20 scripted offline conversations ([`evals/run.py`](evals/run.py)), `pip-audit`, `gitleaks` secret scanning, a Docker build with a Trivy image scan, and Terraform validation ([`ci.yml`](.github/workflows/ci.yml)).
-- **Zero-secret Azure delivery & safe rollouts:** Recordings use the app's managed identity (no storage keys), [`infra/`](infra/) Terraform (with committed multi-platform `.terraform.lock.hcl`) provisions isolated migration/seed Container App jobs, and [`deploy.yml`](.github/workflows/deploy.yml) gates releases on CI using passwordless Azure OIDC and revision-verified `/health` checks.
-- **Kill switch & rate limit:** `AUTOMATION_PAUSED=true` makes the receptionist answer no new calls within a minute, without a redeploy, and the pages, tokens and MCP endpoint are rate-limited per client ([operations guide](docs/operations.md#pause-automation-kill-switch)).
 
 ## Adapting this for your team
 
