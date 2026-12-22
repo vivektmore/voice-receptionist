@@ -303,7 +303,15 @@ class Admission:
 
 
 def admit(call: IncomingCall, settings: Settings, agent_id: str | None) -> Admission:
-    """Whether to answer `call`; numbers are compared in E.164."""
+    """Whether to answer `call`; numbers are compared in E.164. While automation is paused
+    (the kill switch), a call that would be answered is rejected instead."""
+    admission = _route(call, settings, agent_id)
+    if admission.action == "answer" and settings.automation_paused:
+        return Admission("reject", None, "automation is paused")
+    return admission
+
+
+def _route(call: IncomingCall, settings: Settings, agent_id: str | None) -> Admission:
     if call.to.is_phone:
         if settings.acs_phone_number is None:
             return Admission("reject", None, "phone calling is off")

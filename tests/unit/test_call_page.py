@@ -138,3 +138,18 @@ async def test_a_quiet_transcript_keeps_its_connection_alive(
             calling.feeds.end(CALLER_ID)
 
     assert ": keepalive\n\n" in bodies[0]
+
+
+async def test_no_call_token_while_the_receptionist_is_paused(settings: Settings) -> None:
+    paused = create_app(settings.model_copy(update={"automation_paused": True}))
+    calling: Calling = paused.state.calling
+    calling.identities = FakeIdentities()
+    calling.clock = FakeClock()
+    async with httpx2.AsyncClient(
+        transport=httpx2.ASGITransport(app=paused), base_url="https://testserver"
+    ) as client:
+        await client.get(f"/?key={settings.access_key.get_secret_value()}", follow_redirects=True)
+        response = await client.post("/api/token")
+
+    assert response.status_code == 503
+    assert response.json() == {"error": "the receptionist is paused"}

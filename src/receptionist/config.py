@@ -65,6 +65,14 @@ class Settings(BaseSettings):
     recording_container: str = Field(default="recordings", min_length=3, max_length=63)
     public_base_url: str
 
+    # Kill switch: true makes the receptionist answer no new calls, without a redeploy.
+    automation_paused: bool = False
+    # Requests per minute per client on the pages, tokens and MCP (not Event Grid or the health
+    # checks). Behind Azure Container Apps ingress set TRUSTED_PROXY_HOPS=1; 0 ignores
+    # X-Forwarded-For, so a client cannot spoof its rate-limit key.
+    rate_limit_per_minute: int = Field(default=120, gt=0, le=10000)
+    trusted_proxy_hops: int = Field(default=0, ge=0, le=5)
+
     @field_validator("access_key")
     @classmethod
     def _access_key_is_long_enough(cls, value: SecretStr) -> SecretStr:

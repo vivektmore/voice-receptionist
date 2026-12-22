@@ -97,3 +97,9 @@ variable "monthly_budget_amount" {
   description = "Monthly budget for this resource group, in the subscription's billing currency (USD, EUR, INR, ...); alerts fire at 50% and 100%. No default, because the same number means a different amount in each currency."
   type        = number
 }
+
+variable "automation_paused" {
+  description = "Kill switch: true pauses automated actions (see docs/operations.md)."
+  type        = bool
+  default     = false
+}
