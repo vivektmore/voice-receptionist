@@ -195,4 +195,4 @@ This service is structured for rapid clinic or call-center customization: update
 
 Swanvik Dental Studio is a fictional dental clinic used as the reference business; all data is synthetic.
 
-**Hire me / Contact:** LinkedIn https://www.linkedin.com/in/vivektmore/ and vivektmore@gmail.com
+**Hire me / Contact:** [Hire me on Upwork](https://www.upwork.com/freelancers/~01415381fb8bfbf8bb), LinkedIn https://www.linkedin.com/in/vivektmore/ and vivektmore@gmail.com
