@@ -32,6 +32,17 @@ front desk to ring is shown at 3× speed.*
 Calls come in from a browser. The phone path (a clinic number that only allowed callers can
 reach) is built and tested against simulated call events.
 
+## Production readiness
+
+| Quality | What's in place | Where to look |
+|---|---|---|
+| **Security** | Moving or cancelling an appointment takes a second, confirming step, enforced in code; every webhook and media connection is verified; recordings need no storage key; CI scans for secrets and known vulnerabilities | [`confirm.py`](src/receptionist/confirm.py), [`tokens.py`](src/receptionist/tokens.py), [`ci.yml`](.github/workflows/ci.yml) |
+| **Resilience** | Retries and time limits on the voice service; a person takes over when it fails; a database outage doesn't restart the app mid-call | [What breaks](#what-breaks-and-how-its-handled), [`test_health.py`](tests/unit/test_health.py) |
+| **Observability** | Each call's outcome, latency and transcript on a calls page; JSON logs without personal data; an audit row for every clinic tool call | [`calls_log.py`](src/receptionist/calls_log.py), [`log_setup.py`](src/receptionist/log_setup.py) |
+| **Scalability** | Scales to zero when idle and up to **one replica**, by design: calls live in that process's memory. Growing past it needs shared call state and a managed database | [One replica only](docs/running-locally.md#one-replica-only), [Next steps](#possible-next-steps) |
+| **Maintainability** | Strict types, over 700 tests, scripted conversations on every pull request, and a record of each major decision | [Numbers](#numbers), [Design decisions](#design-decisions) |
+| **Operational ownership** | A guide for health checks, logs, common faults, rollback and key changes; releases wait for CI; budget alerts | [Operating the service](docs/operations.md), [`deploy.yml`](.github/workflows/deploy.yml) |
+
 ## Architecture
 
 ```mermaid
@@ -62,7 +73,8 @@ uv run python evals/run.py --offline
 The tests and the offline scripted conversations need no Azure account (both use Docker for
 a throwaway Postgres; skip the integration tests with `-m "not integration"`). The
 conversations are described in [evals/README.md](evals/README.md). To place a real call, see
-[docs/running-locally.md](docs/running-locally.md); to deploy, [docs/deploying.md](docs/deploying.md).
+[docs/running-locally.md](docs/running-locally.md); to deploy, [docs/deploying.md](docs/deploying.md);
+to run it afterwards, [docs/operations.md](docs/operations.md).
 
 ## What breaks and how it's handled
 
@@ -136,7 +148,7 @@ scripts/            synthetic data seeding
 tests/              unit and integration tests, and fakes for every Azure service
 evals/              scripted conversations: 20 scenarios, run offline in CI and live by hand
 infra/              Terraform for Azure
-docs/               running locally, deploying, and the decision records
+docs/               running locally, deploying, operating, and the decision records
 ```
 
 ## Design decisions
@@ -172,7 +184,7 @@ Left out on purpose, to keep the scope to one clinic's receptionist:
 
 - **Privacy-safe logging & secret hygiene:** Log filters ([`log_setup.py`](src/receptionist/log_setup.py)) strip query strings and tokens from HTTP/WebSocket access logs and redact emails, phone numbers, bearer tokens, and API keys before emission, verified by unit tests ([`test_log_setup.py`](tests/unit/test_log_setup.py)).
 - **Deterministic call-flow & booking guardrails:** Two-step confirmation tokens for moves/cancellations, the 24-hour change policy, silence reprompting, call time caps, per-purpose signed callback/media verification, and front-desk handoff rules are enforced in code rather than relying on the voice model alone.
-- **Automated quality gates & scripted evals:** Every pull request runs `ruff`, `mypy --strict`, `pytest --cov` (`>= 80%` gate with Testcontainers Postgres), 19 scripted offline conversations ([`evals/run.py`](evals/run.py)), `pip-audit`, `gitleaks` secret scanning, a Docker build with a Trivy image scan, and Terraform validation ([`ci.yml`](.github/workflows/ci.yml)).
+- **Automated quality gates & scripted evals:** Every pull request runs `ruff`, `mypy --strict`, `pytest --cov` (`>= 80%` gate with Testcontainers Postgres), 20 scripted offline conversations ([`evals/run.py`](evals/run.py)), `pip-audit`, `gitleaks` secret scanning, a Docker build with a Trivy image scan, and Terraform validation ([`ci.yml`](.github/workflows/ci.yml)).
 - **Zero-secret Azure delivery & safe rollouts:** Recordings use the app's managed identity (no storage keys), [`infra/`](infra/) Terraform (with committed multi-platform `.terraform.lock.hcl`) provisions isolated migration/seed Container App jobs, and [`deploy.yml`](.github/workflows/deploy.yml) gates releases on CI using passwordless Azure OIDC and revision-verified `/health` checks.
 
 ## Adapting this for your team

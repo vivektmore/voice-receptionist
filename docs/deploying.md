@@ -191,8 +191,8 @@ Running Postgres as a container on an SMB file share is cheap, not robust. The c
   is killed and recovers from its write-ahead log on the next start.
 - **Speed.** Every write and `fsync` goes over the network, so it is slower than local disk.
   Fine for a single clinic's test load, not for production volume.
-- **Not verified here.** Terraform has been formatted and validated, not applied; this setup
-  has not run in Azure yet. If the database will not start, its log
+- **Test calls only.** This setup has run in Azure for test calls, never under production load.
+  If the database will not start, its log
   (`az containerapp logs show --name receptionist-db ...`) names the reason.
 
 For anything beyond testing, use Azure Database for PostgreSQL Flexible Server instead.

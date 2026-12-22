@@ -27,7 +27,7 @@ Swanvik Dental Studio is a fictional dental clinic used as the reference busines
 - `tests/`: unit and integration tests; `tests/fakes/` replaces every Azure service
 - `evals/`: scripted conversations (`scenarios/*.yaml`, format in `evals/README.md`; harness in `evals/harness/`)
 - `infra/`: Terraform for Azure (local state, git-ignored)
-- `docs/`: running locally, deploying, ADRs
+- `docs/`: running locally, deploying, operating, ADRs
 
 ## Conventions
 
