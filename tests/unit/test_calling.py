@@ -104,6 +104,15 @@ def test_an_empty_allow_list_lets_no_phone_call_through(phone_settings: Settings
     assert admit(phone_call(), settings, None).action == "reject"
 
 
+def test_the_kill_switch_rejects_calls_that_would_be_answered(phone_settings: Settings) -> None:
+    paused = phone_settings.model_copy(update={"automation_paused": True})
+    rejected = Admission("reject", None, "automation is paused")
+
+    assert admit(phone_call(caller="+1 (212) 555-0142"), paused, None) == rejected
+    assert admit(browser(), paused, AGENT_ID) == rejected
+    assert admit(browser(to="8:acs:example_desk"), paused, AGENT_ID).action == "ignore"
+
+
 def make_calling(settings: Settings) -> Calling:
     async def no_tools(call_id: int, name: str, arguments: dict[str, object]) -> object:
         raise AssertionError("no tools here")

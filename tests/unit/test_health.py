@@ -24,7 +24,27 @@ def test_health_is_ok_when_the_database_answers(
     response = TestClient(create_app(settings, reachable_database)).get("/health")
 
     assert response.status_code == 200
-    assert response.json() == {"status": "ok"}
+    assert response.json() == {"status": "ok", "automation": "on"}
+
+
+def test_health_shows_the_kill_switch(settings: Settings, reachable_database: Engine) -> None:
+    paused = settings.model_copy(update={"automation_paused": True})
+    response = TestClient(create_app(paused, reachable_database)).get("/health")
+
+    assert response.json() == {"status": "ok", "automation": "paused"}
+
+
+def test_pages_are_rate_limited_but_probes_are_not(
+    settings: Settings, reachable_database: Engine
+) -> None:
+    client = TestClient(
+        create_app(settings.model_copy(update={"rate_limit_per_minute": 2}), reachable_database)
+    )
+    assert [client.get("/calls").status_code for _ in range(2)] == [401, 401]
+    blocked = client.get("/calls")
+    assert blocked.status_code == 429
+    assert int(blocked.headers["Retry-After"]) >= 1
+    assert all(client.get(path).status_code == 200 for path in ("/live", "/health") * 3)
 
 
 def test_health_is_503_without_details_when_the_database_is_down(

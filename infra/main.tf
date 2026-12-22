@@ -482,6 +482,14 @@ resource "azurerm_container_app" "app" {
         name  = "PUBLIC_BASE_URL"
         value = local.public_base_url
       }
+      env {
+        name  = "AUTOMATION_PAUSED"
+        value = tostring(var.automation_paused)
+      }
+      env {
+        name  = "TRUSTED_PROXY_HOPS"
+        value = "1"
+      }
 
       startup_probe {
         transport               = "HTTP"

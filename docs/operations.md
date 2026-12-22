@@ -69,6 +69,22 @@ never reach it, such as when the Event Grid subscription is missing.
 | Calls are never answered, and nothing is logged | The Event Grid subscription is missing, or the app was asleep | [deploying.md](deploying.md), step 4 and "Cold start" |
 | Recordings are "not stored" | Copying to Blob Storage failed | Check the app identity's role on the container |
 
+## Pause automation (kill switch)
+
+Set `AUTOMATION_PAUSED=true` to stop automated actions within about a minute, without building or deploying a new image.
+
+- **What stops:** the receptionist answers no new calls: phone calls to the clinic number and calls from the call page are rejected, and the call page gets no new call token. Calls already in progress carry on to their end.
+- **What keeps working:** the front desk page, the calls page and recordings, the MCP tools, Event Grid deliveries and the health checks.
+
+In Azure, change the setting on the running app (this starts a new revision of the same image):
+
+```bash
+az containerapp update --name <app-name> --resource-group <resource-group> \
+  --set-env-vars AUTOMATION_PAUSED=true
+```
+
+Also set `automation_paused = true` in your `terraform.tfvars`, so the next `terraform apply` keeps it paused. Set both back to `false` to resume. `GET /health` reports `"automation": "paused"` while the switch is on.
+
 ## Rolling back
 
 Every release has an image tagged with its commit. Point the app at the last good one:

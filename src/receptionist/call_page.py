@@ -182,6 +182,11 @@ async def caller_token(request: Request) -> Response:
     if not is_owner(request):
         return unauthorized()
     calling = _calling(request)
+    if calling.settings.automation_paused:
+        # Kill switch: no token, so the page cannot place a call the receptionist would refuse.
+        return JSONResponse(
+            {"error": "the receptionist is paused"}, status_code=503, headers=PAGE_HEADERS
+        )
     credentials = await calling.identities.caller()
     target = await calling.agent_id()
     return JSONResponse(

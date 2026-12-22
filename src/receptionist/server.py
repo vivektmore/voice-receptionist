@@ -3,10 +3,11 @@ page, the front desk page, the calls page and the calling routes (Event Grid, Ca
 Automation callbacks, the media socket)."""
 
 import logging
-from collections.abc import AsyncIterator
+import time
+from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Request, Response
 from fastapi.responses import JSONResponse
 from sqlalchemy import Engine, text
 from sqlalchemy.exc import SQLAlchemyError
@@ -15,10 +16,14 @@ from starlette.routing import Route
 from receptionist import call_page, calling, calls_log, calls_page, front_desk, mcp_server
 from receptionist.config import Settings, load_settings
 from receptionist.db import make_engine
+from receptionist.guards import RateLimiter, client_key
 from receptionist.log_setup import configure_logging
 from receptionist.recordings import recording_store
 
 logger = logging.getLogger(__name__)
+
+# Platform probes and Azure's signed deliveries are never rate-limited.
+UNLIMITED_PREFIXES = ("/health", "/live", "/api/events/")
 
 
 def create_app(settings: Settings, engine: Engine | None = None) -> FastAPI:
@@ -66,6 +71,22 @@ def create_app(settings: Settings, engine: Engine | None = None) -> FastAPI:
     app.include_router(front_desk.router)
     app.include_router(calls_page.router)
     app.include_router(calling.router)
+    limiter = RateLimiter(settings.rate_limit_per_minute)
+
+    @app.middleware("http")
+    async def rate_limit(
+        request: Request, call_next: Callable[[Request], Awaitable[Response]]
+    ) -> Response:
+        if not request.url.path.startswith(UNLIMITED_PREFIXES):
+            key = client_key(request, settings.trusted_proxy_hops)
+            now = time.monotonic()
+            if not limiter.allow(key, now):
+                return JSONResponse(
+                    {"error": "rate limit exceeded"},
+                    status_code=429,
+                    headers={"Retry-After": str(limiter.retry_after(key, now))},
+                )
+        return await call_next(request)
 
     @app.get("/health")
     def health() -> JSONResponse:
@@ -76,7 +97,8 @@ def create_app(settings: Settings, engine: Engine | None = None) -> FastAPI:
         except SQLAlchemyError as exc:
             logger.error("Health check: the database did not answer: %s", type(exc).__name__)
             return JSONResponse({"status": "unavailable"}, status_code=503)
-        return JSONResponse({"status": "ok"})
+        automation = "paused" if settings.automation_paused else "on"
+        return JSONResponse({"status": "ok", "automation": automation})
 
     @app.get("/live")
     def live() -> dict[str, str]:
