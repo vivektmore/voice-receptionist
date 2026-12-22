@@ -32,24 +32,6 @@ front desk to ring is shown at 3× speed.*
 Calls come in from a browser. The phone path (a clinic number that only allowed callers can
 reach) is built and tested against simulated call events.
 
-## Production readiness
-
-| Quality | What's in place | Where to look |
-|---|---|---|
-| **Security** | Moving or cancelling an appointment takes a second, confirming step, enforced in code; every webhook and media connection is verified; recordings need no storage key; CI scans for secrets, known vulnerabilities and code issues (CodeQL) and lists every dependency (SBOM); a [security policy](SECURITY.md) explains how to report a problem | [`confirm.py`](src/receptionist/confirm.py), [`tokens.py`](src/receptionist/tokens.py), [`ci.yml`](.github/workflows/ci.yml) |
-| **Resilience** | Retries and time limits on the voice service; a person takes over when it fails; a database outage doesn't restart the app mid-call; each client is rate-limited | [What breaks](#what-breaks-and-how-its-handled), [`test_health.py`](tests/unit/test_health.py) |
-| **Observability** | Each call's outcome, latency and transcript on a calls page; an email when a call fails; JSON logs without personal data; an audit row for every clinic tool call | [`calls_log.py`](src/receptionist/calls_log.py), [`log_setup.py`](src/receptionist/log_setup.py) |
-| **Scalability** | Scales to zero when idle and up to **one replica**, by design: calls live in that process's memory. Growing past it needs shared call state and a managed database | [One replica only](docs/running-locally.md#one-replica-only), [Next steps](#possible-next-steps) |
-| **Maintainability** | Strict types, over 700 tests, scripted conversations on every pull request, and a record of each major decision | [Numbers](#numbers), [Design decisions](#design-decisions) |
-| **Operational ownership** | A kill switch pauses the automation without a redeploy; a guide for health checks, logs, common faults, rollback and key changes; releases wait for CI; failure and budget alerts | [Operating the service](docs/operations.md), [Kill switch](docs/operations.md#pause-automation-kill-switch), [`deploy.yml`](.github/workflows/deploy.yml) |
-
-Also in place:
-
-- **Log redaction:** query strings, tokens, emails, phone numbers and API keys are removed before a log line is written ([`test_log_setup.py`](tests/unit/test_log_setup.py)).
-- **Call rules in code:** the 24-hour change policy, silence reprompts, call time limits and the front desk handoff don't depend on the voice model.
-- **CI on every pull request:** ruff, `mypy --strict`, pytest with an 80% coverage floor on real Postgres, 20 scripted conversations ([`evals/run.py`](evals/run.py)), gitleaks, pip-audit, a banned-word check, a Trivy image scan and Terraform checks ([`ci.yml`](.github/workflows/ci.yml)).
-- **Keyless Azure delivery:** Terraform with a committed provider lockfile and separate migration and seed jobs ([`infra/`](infra/)); deploys sign in to Azure with OIDC and check `/health` on the new revision ([`deploy.yml`](.github/workflows/deploy.yml)).
-
 ## Architecture
 
 ```mermaid
@@ -68,6 +50,45 @@ Voice Live session that does speech recognition, the model, the voice and turn d
 The model's tool calls run the clinic tools (identity check, availability, booking with
 preview and confirmation) against Postgres, and every tool call leaves an audit row. A
 handoff rings the front desk page into the call; recordings are copied to Blob Storage.
+
+## Tech stack
+
+[![CI](https://github.com/vivektmore/voice-receptionist/actions/workflows/ci.yml/badge.svg)](https://github.com/vivektmore/voice-receptionist/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+[![Python 3.12](https://img.shields.io/badge/python-3.12-blue.svg)](.python-version)
+
+- **Voice:** Azure AI Voice Live (`gpt-realtime-mini`, an Azure neural voice), Azure
+  Communication Services Call Automation and the ACS Calling SDK for the browser pages
+- **App:** Python 3.12, FastAPI, SQLAlchemy and Alembic, Postgres 16, the MCP Python SDK
+- **Quality:** uv, ruff, mypy (strict), pytest with Testcontainers, gitleaks, pre-commit
+- **Delivery:** Docker, GitHub Actions, GHCR, Terraform, Azure Container Apps, Blob Storage
+
+## Design decisions
+
+- [0001. Azure Voice Live and Communication Services](docs/adr/0001-azure-voice-live-and-acs.md):
+  one Azure stack for telephony, speech and model, and what ACS's announced retirement means.
+- [0002. Voice Live model, voice and client](docs/adr/0002-model-and-voice-tier.md): the
+  lowest-cost model that handles the tool flows, and how cost per call is computed.
+- [0003. Clinic tools as an MCP server](docs/adr/0003-tools-as-mcp-server.md): one tool
+  table for MCP and Voice Live, called in process during a call.
+- [0004. Front desk handoff](docs/adr/0004-front-desk-handoff.md): Add Participant rather
+  than transfer, so a missed ring falls back to taking a message.
+- [0005. Recordings in Blob Storage](docs/adr/0005-recordings-in-blob.md): copied from Call
+  Automation with the app's managed identity; no storage keys anywhere.
+
+## Project structure
+
+```text
+src/receptionist/   the app: calls, voice session, tools, front desk, calls page
+  prompts/          the agent's system prompt
+  web/              the call, front desk and calls pages
+migrations/         Alembic migrations
+scripts/            synthetic data seeding
+tests/              unit and integration tests, and fakes for every Azure service
+evals/              scripted conversations: 20 scenarios, run offline in CI and live by hand
+infra/              Terraform for Azure
+docs/               running locally, deploying, operating, and the decision records
+```
 
 ## Quick start
 
@@ -132,44 +153,23 @@ have not been run again together. Four were not run: three cannot be staged live
 needs the clinic to be open. A conversation cost about $0.07 at list prices. Turns were
 typed, so speech recognition was not tested.
 
-## Tech stack
+## Production readiness
 
-[![CI](https://github.com/vivektmore/voice-receptionist/actions/workflows/ci.yml/badge.svg)](https://github.com/vivektmore/voice-receptionist/actions/workflows/ci.yml)
-[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
-[![Python 3.12](https://img.shields.io/badge/python-3.12-blue.svg)](.python-version)
+| Quality | What's in place | Where to look |
+|---|---|---|
+| **Security** | Moving or cancelling an appointment takes a second, confirming step, enforced in code; every webhook and media connection is verified; recordings need no storage key; CI scans for secrets, known vulnerabilities and code issues (CodeQL) and lists every dependency (SBOM); a [security policy](SECURITY.md) explains how to report a problem | [`confirm.py`](src/receptionist/confirm.py), [`tokens.py`](src/receptionist/tokens.py), [`ci.yml`](.github/workflows/ci.yml) |
+| **Resilience** | Retries and time limits on the voice service; a person takes over when it fails; a database outage doesn't restart the app mid-call; each client is rate-limited | [What breaks](#what-breaks-and-how-its-handled), [`test_health.py`](tests/unit/test_health.py) |
+| **Observability** | Each call's outcome, latency and transcript on a calls page; an email when a call fails; JSON logs without personal data; an audit row for every clinic tool call | [`calls_log.py`](src/receptionist/calls_log.py), [`log_setup.py`](src/receptionist/log_setup.py) |
+| **Scalability** | Scales to zero when idle and up to **one replica**, by design: calls live in that process's memory. Growing past it needs shared call state and a managed database | [One replica only](docs/running-locally.md#one-replica-only), [Next steps](#possible-next-steps) |
+| **Maintainability** | Strict types, over 700 tests, scripted conversations on every pull request, and a record of each major decision | [Numbers](#numbers), [Design decisions](#design-decisions) |
+| **Operational ownership** | A kill switch pauses the automation without a redeploy; a guide for health checks, logs, common faults, rollback and key changes; releases wait for CI; failure and budget alerts | [Operating the service](docs/operations.md), [Kill switch](docs/operations.md#pause-automation-kill-switch), [`deploy.yml`](.github/workflows/deploy.yml) |
 
-- **Voice:** Azure AI Voice Live (`gpt-realtime-mini`, an Azure neural voice), Azure
-  Communication Services Call Automation and the ACS Calling SDK for the browser pages
-- **App:** Python 3.12, FastAPI, SQLAlchemy and Alembic, Postgres 16, the MCP Python SDK
-- **Quality:** uv, ruff, mypy (strict), pytest with Testcontainers, gitleaks, pre-commit
-- **Delivery:** Docker, GitHub Actions, GHCR, Terraform, Azure Container Apps, Blob Storage
+Also in place:
 
-## Project structure
-
-```text
-src/receptionist/   the app: calls, voice session, tools, front desk, calls page
-  prompts/          the agent's system prompt
-  web/              the call, front desk and calls pages
-migrations/         Alembic migrations
-scripts/            synthetic data seeding
-tests/              unit and integration tests, and fakes for every Azure service
-evals/              scripted conversations: 20 scenarios, run offline in CI and live by hand
-infra/              Terraform for Azure
-docs/               running locally, deploying, operating, and the decision records
-```
-
-## Design decisions
-
-- [0001. Azure Voice Live and Communication Services](docs/adr/0001-azure-voice-live-and-acs.md):
-  one Azure stack for telephony, speech and model, and what ACS's announced retirement means.
-- [0002. Voice Live model, voice and client](docs/adr/0002-model-and-voice-tier.md): the
-  lowest-cost model that handles the tool flows, and how cost per call is computed.
-- [0003. Clinic tools as an MCP server](docs/adr/0003-tools-as-mcp-server.md): one tool
-  table for MCP and Voice Live, called in process during a call.
-- [0004. Front desk handoff](docs/adr/0004-front-desk-handoff.md): Add Participant rather
-  than transfer, so a missed ring falls back to taking a message.
-- [0005. Recordings in Blob Storage](docs/adr/0005-recordings-in-blob.md): copied from Call
-  Automation with the app's managed identity; no storage keys anywhere.
+- **Log redaction:** query strings, tokens, emails, phone numbers and API keys are removed before a log line is written ([`test_log_setup.py`](tests/unit/test_log_setup.py)).
+- **Call rules in code:** the 24-hour change policy, silence reprompts, call time limits and the front desk handoff don't depend on the voice model.
+- **CI on every pull request:** ruff, `mypy --strict`, pytest with an 80% coverage floor on real Postgres, 20 scripted conversations ([`evals/run.py`](evals/run.py)), gitleaks, pip-audit, a banned-word check, a Trivy image scan and Terraform checks ([`ci.yml`](.github/workflows/ci.yml)).
+- **Keyless Azure delivery:** Terraform with a committed provider lockfile and separate migration and seed jobs ([`infra/`](infra/)); deploys sign in to Azure with OIDC and check `/health` on the new revision ([`deploy.yml`](.github/workflows/deploy.yml)).
 
 ## Possible next steps
 

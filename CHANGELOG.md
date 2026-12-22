@@ -16,7 +16,8 @@ All notable changes to this project are listed here. The format follows [Keep a 
 
 ### Documentation
 
-- Merge the two production sections into one
+- Order README sections by build lifecycle
+- Merge the two production sections into one (#29)
 - Add Upwork link to the hire section (#25)
 - Add production readiness table and operations guide (#24)
 - Compress the README GIF so the page loads faster (#22)
