@@ -38,10 +38,10 @@ reach) is built and tested against simulated call events.
 |---|---|---|
 | **Security** | Moving or cancelling an appointment takes a second, confirming step, enforced in code; every webhook and media connection is verified; recordings need no storage key; CI scans for secrets and known vulnerabilities | [`confirm.py`](src/receptionist/confirm.py), [`tokens.py`](src/receptionist/tokens.py), [`ci.yml`](.github/workflows/ci.yml) |
 | **Resilience** | Retries and time limits on the voice service; a person takes over when it fails; a database outage doesn't restart the app mid-call | [What breaks](#what-breaks-and-how-its-handled), [`test_health.py`](tests/unit/test_health.py) |
-| **Observability** | Each call's outcome, latency and transcript on a calls page; JSON logs without personal data; an audit row for every clinic tool call | [`calls_log.py`](src/receptionist/calls_log.py), [`log_setup.py`](src/receptionist/log_setup.py) |
+| **Observability** | Each call's outcome, latency and transcript on a calls page; an email when a call fails; JSON logs without personal data; an audit row for every clinic tool call | [`calls_log.py`](src/receptionist/calls_log.py), [`log_setup.py`](src/receptionist/log_setup.py) |
 | **Scalability** | Scales to zero when idle and up to **one replica**, by design: calls live in that process's memory. Growing past it needs shared call state and a managed database | [One replica only](docs/running-locally.md#one-replica-only), [Next steps](#possible-next-steps) |
 | **Maintainability** | Strict types, over 700 tests, scripted conversations on every pull request, and a record of each major decision | [Numbers](#numbers), [Design decisions](#design-decisions) |
-| **Operational ownership** | A guide for health checks, logs, common faults, rollback and key changes; releases wait for CI; budget alerts | [Operating the service](docs/operations.md), [`deploy.yml`](.github/workflows/deploy.yml) |
+| **Operational ownership** | A guide for health checks, logs, common faults, rollback and key changes; releases wait for CI; failure and budget alerts | [Operating the service](docs/operations.md), [`deploy.yml`](.github/workflows/deploy.yml) |
 
 ## Architecture
 

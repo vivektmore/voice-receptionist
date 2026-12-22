@@ -34,7 +34,7 @@ Follow the logs live:
 az containerapp logs show --name receptionist --resource-group rg-voice-receptionist --follow
 ```
 
-Or list the last day's errors, in the Log Analytics workspace `log-voice-receptionist` (30 days
+Or list the last day's failures, in the Log Analytics workspace `log-voice-receptionist` (30 days
 are kept):
 
 ```kusto
@@ -42,11 +42,21 @@ ContainerAppConsoleLogs_CL
 | where TimeGenerated > ago(1d) and ContainerAppName_s == "receptionist"
 | extend entry = parse_json(Log_s)
 | where tostring(entry.level) == "ERROR"
-| project TimeGenerated, message = tostring(entry.message)
+    or (tostring(entry.event) == "call_finished" and tostring(entry.outcome) == "error")
+| project TimeGenerated, message = tostring(entry.message), detail = tostring(entry.outcome_detail)
 ```
 
-The only automatic alerts are the budget emails, at 50% and 100% of the monthly amount. Nothing
-sends an alert when calls fail, so add one on the query above before relying on the service.
+## Alerts
+
+Both go to `budget_alert_email`:
+
+- **Failures:** every 15 minutes, Azure runs the query above over the last 30. If it finds a failed
+  call or an error, it sends one email, then another when the failures stop. Failures in between
+  send no further emails, so check the calls page too.
+- **Budget:** at 50% and 100% of the monthly amount.
+
+The failure alert reads the app's own log. It can't see an app that doesn't start, or calls that
+never reach it, such as when the Event Grid subscription is missing.
 
 ## When something is wrong
 

@@ -125,6 +125,63 @@ resource "azurerm_log_analytics_workspace" "main" {
   tags                = local.tags
 }
 
+# --- Failure alert: an email when the app logs an error or a call ends as one ---
+
+resource "azurerm_monitor_action_group" "owner" {
+  name                = "ag-voice-receptionist"
+  resource_group_name = azurerm_resource_group.main.name
+  short_name          = "receptionist"
+  tags                = local.tags
+
+  email_receiver {
+    name                    = "owner"
+    email_address           = var.budget_alert_email
+    use_common_alert_schema = true
+  }
+}
+
+resource "azurerm_monitor_scheduled_query_rules_alert_v2" "failures" {
+  name                = "alert-voice-receptionist-failures"
+  display_name        = "Voice receptionist: a call failed or the app logged an error"
+  description         = "What to do: docs/operations.md, When something is wrong."
+  location            = azurerm_resource_group.main.location
+  resource_group_name = azurerm_resource_group.main.name
+  scopes              = [azurerm_log_analytics_workspace.main.id]
+  severity            = 1
+  tags                = local.tags
+
+  # The window is longer than the interval, so a line that reaches the workspace a few minutes
+  # late is still counted.
+  evaluation_frequency = "PT15M"
+  window_duration      = "PT30M"
+
+  # One email when failures start and one when they stop, not one per check.
+  auto_mitigation_enabled = true
+
+  # The log table exists only once a container has written to it, so on the first apply Azure
+  # would refuse the query.
+  skip_query_validation = true
+
+  criteria {
+    # A call can fail without an ERROR line (its audio never connected, for one), so its
+    # outcome counts too. The field names come from log_setup.py and calls_log.py.
+    query                   = <<-KQL
+      ContainerAppConsoleLogs_CL
+      | where ContainerAppName_s == "${local.app_name}"
+      | extend entry = parse_json(Log_s)
+      | where tostring(entry.level) == "ERROR"
+          or (tostring(entry.event) == "call_finished" and tostring(entry.outcome) == "error")
+    KQL
+    time_aggregation_method = "Count"
+    operator                = "GreaterThan"
+    threshold               = 0
+  }
+
+  action {
+    action_groups = [azurerm_monitor_action_group.owner.id]
+  }
+}
+
 # --- Telephony and Voice Live ---
 
 resource "azurerm_communication_service" "main" {

@@ -4,12 +4,15 @@ import io
 import json
 import logging
 from collections.abc import Iterator
+from datetime import UTC, datetime
 from typing import Any
 
 import pytest
 
 from receptionist import voice_session
+from receptionist.calls_log import log_call
 from receptionist.config import Settings
+from receptionist.db import Call
 from receptionist.log_setup import (
     JsonFormatter,
     RedactingFilter,
@@ -248,3 +251,19 @@ def test_app_and_server_loggers_redact_pii_and_secrets(app_logger: logging.Logge
     assert bearer_val not in line["message"]
     assert "[REDACTED_EMAIL]" in line["message"]
     assert "[REDACTED_PHONE]" in line["message"]
+
+
+def test_a_failed_call_logs_the_fields_the_failure_alert_reads(app_logger: logging.Logger) -> None:
+    # The alert's query in infra/main.tf looks for these names; renaming one would silence it.
+    configure_logging()
+    stream = io.StringIO()
+    handler = app_logger.handlers[0]
+    assert isinstance(handler, logging.StreamHandler)
+    handler.setStream(stream)
+
+    log_call(Call(id=7, channel="browser", started_at=datetime.now(UTC), outcome="error"))
+    logging.getLogger("receptionist.calling").error("Call 7: the call failed: RuntimeError")
+
+    finished, error = (json.loads(line) for line in stream.getvalue().splitlines())
+    assert (finished["event"], finished["outcome"]) == ("call_finished", "error")
+    assert error["level"] == "ERROR"
