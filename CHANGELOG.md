@@ -15,9 +15,14 @@ All notable changes to this project are listed here. The format follows [Keep a 
 
 ### Documentation
 
+- Show code scanning, SBOM, security policy, kill switch and rate limit in the readiness table
 - Add Upwork link to the hire section (#25)
 - Add production readiness table and operations guide (#24)
 - Compress the README GIF so the page loads faster (#22)
+
+### Maintenance
+
+- Expect the automation field in the MCP health check
 
 ## [1.0.1] - 2026-12-20
 
