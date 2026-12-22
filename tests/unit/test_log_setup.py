@@ -3,11 +3,13 @@
 import io
 import json
 import logging
+import logging.config
 from collections.abc import Iterator
 from datetime import UTC, datetime
 from typing import Any
 
 import pytest
+from uvicorn.config import LOGGING_CONFIG
 
 from receptionist import voice_session
 from receptionist.calls_log import log_call
@@ -170,6 +172,28 @@ def test_server_lines_never_carry_the_query_string(
     assert path.partition("?")[0] in line
     assert "?" not in line
     assert path.partition("?")[2] not in line
+
+
+def test_a_crashed_request_is_one_json_error_line(
+    app_logger: logging.Logger, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """The failure alert reads `level`, so uvicorn's crash line has to be JSON like the app's."""
+    logging.config.dictConfig(LOGGING_CONFIG)
+    configure_logging()
+
+    logging.getLogger("uvicorn.access").info(
+        '%s - "%s %s HTTP/%s" %d', "10.0.0.1:5000", "GET", "/calls?key=owner-key", "1.1", 500
+    )
+    try:
+        raise RuntimeError("a caller's words")
+    except RuntimeError:
+        logging.getLogger("uvicorn.error").exception("Exception in ASGI application\n")
+
+    out, err = capsys.readouterr()
+    access, crash = (json.loads(line) for line in (out + err).splitlines())
+    assert "/calls" in access["message"] and "owner-key" not in access["message"]
+    assert (crash["level"], crash["error"]) == ("ERROR", "RuntimeError")
+    assert "a caller's words" not in err
 
 
 def test_redact_text_strips_query_strings_secrets_and_pii() -> None:
