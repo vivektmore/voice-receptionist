@@ -335,10 +335,12 @@ class CallStore:
     def __init__(self, engine: Engine) -> None:
         self._engine = engine
 
-    async def start(self, channel: CallChannel, started_at: datetime) -> int:
+    async def start(
+        self, channel: CallChannel, started_at: datetime, correlation_id: str | None = None
+    ) -> int:
         def insert() -> int:
             with session_scope(self._engine) as session:
-                row = Call(channel=channel, started_at=started_at)
+                row = Call(channel=channel, started_at=started_at, correlation_id=correlation_id)
                 session.add(row)
                 session.flush()
                 return row.id
@@ -422,7 +424,10 @@ class Calling:
         await self.identities.aclose()
 
     async def agent_id(self) -> str:
-        """The identity the call page dials; made once per process."""
+        """The identity the call page dials: the one in the settings, or one made once per
+        process."""
+        if self.settings.acs_agent_identity is not None:
+            return self.settings.acs_agent_identity
         if self._agent_lock is None:
             self._agent_lock = anyio.Lock()
         async with self._agent_lock:
@@ -498,7 +503,7 @@ class Calling:
         tasks = self._tasks
         if tasks is None:
             raise RuntimeError("The calling service is not running.")
-        call_id = await self.store.start(channel, self.clock.now())
+        call_id = await self.store.start(channel, self.clock.now(), call.correlation_id)
         active = ActiveCall(
             call_id=call_id,
             channel=channel,

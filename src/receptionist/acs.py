@@ -93,6 +93,7 @@ class IncomingCall:
     caller: Party
     incoming_call_context: str
     server_call_id: str | None
+    correlation_id: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -151,6 +152,7 @@ def parse_incoming_call(data: Mapping[str, Any]) -> IncomingCall:
         caller=_party(data.get("from")),
         incoming_call_context=context,
         server_call_id=_text(data.get("serverCallId")),
+        correlation_id=_text(data.get("correlationId")),
     )
 
 

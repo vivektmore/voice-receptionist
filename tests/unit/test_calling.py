@@ -255,6 +255,15 @@ async def test_the_agent_identity_is_made_once(settings: Settings) -> None:
 
 
 @pytest.mark.anyio
+async def test_an_agent_identity_from_the_settings_is_used_as_it_is(settings: Settings) -> None:
+    calling = make_calling(settings.model_copy(update={"acs_agent_identity": "8:acs:fixed_1"}))
+
+    assert await calling.agent_id() == "8:acs:fixed_1"
+    identities: FakeIdentities = calling.identities  # type: ignore[assignment]
+    assert identities.agents_created == 0
+
+
+@pytest.mark.anyio
 async def test_a_call_that_was_never_answered_is_not_hung_up(settings: Settings) -> None:
     calling = make_calling(settings)
     active = ActiveCall(call_id=4, channel="phone", caller_id=None, callback_url="")
@@ -279,7 +288,9 @@ class FakeStore:
         self.kept: list[tuple[int, str]] = []  # each write of a server call id
         self.lookups_fail = False
 
-    async def start(self, channel: str, started_at: object) -> int:
+    async def start(
+        self, channel: str, started_at: object, correlation_id: str | None = None
+    ) -> int:
         if self.failures:
             self.failures -= 1
             raise RuntimeError("database down")

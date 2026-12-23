@@ -1,6 +1,6 @@
 """FastAPI application entrypoint: the health checks, the MCP endpoint at `/mcp`, the call
-page, the front desk page, the calls page and the calling routes (Event Grid, Call
-Automation callbacks, the media socket)."""
+page, the front desk page, the calls page, the records address and the calling routes (Event
+Grid, Call Automation callbacks, the media socket)."""
 
 import logging
 import time
@@ -13,7 +13,15 @@ from sqlalchemy import Engine, text
 from sqlalchemy.exc import SQLAlchemyError
 from starlette.routing import Route
 
-from receptionist import call_page, calling, calls_log, calls_page, front_desk, mcp_server
+from receptionist import (
+    call_page,
+    calling,
+    calls_log,
+    calls_page,
+    front_desk,
+    mcp_server,
+    records,
+)
 from receptionist.config import Settings, load_settings
 from receptionist.db import make_engine
 from receptionist.guards import RateLimiter, client_key
@@ -49,6 +57,7 @@ def create_app(settings: Settings, engine: Engine | None = None) -> FastAPI:
 
     app = FastAPI(title="Swanvik Dental Studio receptionist", lifespan=lifespan)
     app.state.settings = settings
+    app.state.engine = database
     # Calls: the hooks and ACS clients on it can be replaced before the app serves.
     calls = calling.Calling.create(settings, database)
     app.state.calling = calls
@@ -70,6 +79,7 @@ def create_app(settings: Settings, engine: Engine | None = None) -> FastAPI:
     app.include_router(call_page.router)
     app.include_router(front_desk.router)
     app.include_router(calls_page.router)
+    app.include_router(records.router)
     app.include_router(calling.router)
     limiter = RateLimiter(settings.rate_limit_per_minute)
 

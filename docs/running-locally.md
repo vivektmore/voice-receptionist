@@ -154,3 +154,29 @@ Calls in progress and live transcripts are kept in the app's memory, so a call's
 callbacks and media connection must reach the same process that answered it. Run a single
 instance; when deployed, the container app's maximum replicas is 1 (`infra/main.tf`; see
 [deploying.md](deploying.md)).
+
+## 9. Test it with an automated caller
+
+A test tool can place the calls instead of a person, through Call Automation in the same ACS
+resource: ACS doesn't connect calls between two resources. It needs two settings and the
+patients it plays:
+
+1. `ACS_AGENT_IDENTITY`: the identity to call, `8:acs:...`, made once with
+   `az communication user-identity user create`. Without it the receptionist makes a new
+   identity at every start.
+2. `RECORDS_TOKEN`: a random value of at least 32 characters, not the access key. It opens
+   `GET <PUBLIC_BASE_URL>/api/calls/<correlation id>/record` to a caller that sends it as a
+   bearer token; without it that address doesn't exist. The correlation id is the one Azure
+   gives the call. The answer says what the call left behind, with no names, dates or times:
+
+   ```json
+   {"appointments": [{"type": "checkup", "day": "Tuesday", "status": "booked"}], "transfer": null, "outcome": "completed"}
+   ```
+
+   Visits the call changed come first, then the other coming visits of the patient it
+   identified. `transfer` is why the call was passed on, such as `emergency`.
+3. `uv run --env-file .env python scripts/seed.py --test-callers`: the usual synthetic data
+   and five more invented patients, each with one visit on a fixed weekday
+   (`TEST_CALLERS` in the script). Calls change these visits, so seed again before each run.
+
+Turn both settings off when the test is over.

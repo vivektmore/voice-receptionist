@@ -19,7 +19,6 @@ key (`Authorization: Bearer <ACCESS_KEY>`), not part of a phone or browser call.
 transport is stateless and answers in JSON, so any replica can serve any request.
 """
 
-import hmac
 import importlib.metadata
 import json
 import logging
@@ -53,6 +52,7 @@ from receptionist import tools
 from receptionist.config import Settings, load_settings
 from receptionist.db import make_engine
 from receptionist.errors import DomainError, InvalidArguments, UnknownTool
+from receptionist.guards import bearer_matches
 from receptionist.models import (
     AvailabilityRequest,
     BookRequest,
@@ -369,20 +369,13 @@ class RequireAccessKey:
         self._key = access_key
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
-        if self._authorized(Headers(scope=scope).get("authorization", "")):
+        if bearer_matches(Headers(scope=scope).get("authorization", ""), self._key):
             await self._app(scope, receive, send)
             return
         response = JSONResponse(
             {"error": "unauthorized"}, status_code=401, headers={"WWW-Authenticate": "Bearer"}
         )
         await response(scope, receive, send)
-
-    def _authorized(self, header: str) -> bool:
-        expected = self._key.get_secret_value()
-        if not expected.strip():
-            return False  # fail closed: an empty key must never match an empty token
-        scheme, _, token = header.partition(" ")
-        return scheme.lower() == "bearer" and hmac.compare_digest(token.encode(), expected.encode())
 
 
 def main() -> None:

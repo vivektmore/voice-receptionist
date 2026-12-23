@@ -5,7 +5,7 @@ from alembic import command
 from alembic.autogenerate import compare_metadata
 from alembic.config import Config
 from alembic.runtime.migration import MigrationContext
-from sqlalchemy import Engine, func, inspect, select
+from sqlalchemy import Engine, func, inspect, select, text
 from sqlalchemy.exc import IntegrityError
 
 from receptionist.db import (
@@ -230,8 +230,14 @@ def test_downgrading_past_the_silent_caller_outcome_keeps_its_calls_as_completed
         command.downgrade(alembic_cfg, "0003")
         with session_scope(engine) as session:
             assert session.scalars(select(Call.outcome)).one() == "completed"
+        # In SQL, because `Call` names columns that a later revision adds.
+        insert = text(
+            "INSERT INTO calls (channel, started_at, outcome) VALUES ('phone', :at, :outcome)"
+        )
+        with session_scope(engine) as session:
+            session.execute(insert, {"at": START, "outcome": "completed"})
         with pytest.raises(IntegrityError), session_scope(engine) as session:
-            session.add(Call(channel="phone", started_at=START, outcome="caller_silent"))
+            session.execute(insert, {"at": START, "outcome": "caller_silent"})
     finally:
         command.upgrade(alembic_cfg, "head")
 
