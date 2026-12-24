@@ -156,6 +156,21 @@ TOKENS_PER_PRICE_UNIT = Decimal(1_000_000)
 
 _CLINIC_TOOLS = frozenset(tool.name for tool in TOOLS)
 _CHANGE_TOOLS = frozenset({"book_appointment", "move_appointment", "cancel_appointment"})
+# Words with which an agent says that a change went through.
+_DONE_WORDS = frozenset(
+    [
+        "booked",
+        "scheduled",
+        "confirmed",
+        "moved",
+        "rescheduled",
+        "changed",
+        "cancelled",
+        "canceled",
+        "set",
+        "done",
+    ]
+)
 # Errors that mean the booking was never really attempted, so nothing is in progress.
 _NOT_ATTEMPTED = frozenset({"InvalidArguments", "UnknownTool"})
 
@@ -318,6 +333,16 @@ def _exception_types(exc: BaseException) -> str:
     return type(exc).__name__
 
 
+def result_line(tool: str, summary: str) -> str:
+    """What to tell a caller whose change went through, from the summary the tool returned."""
+    visit = summary.removesuffix(" (cancelled)")
+    visit = f"your {visit[:1].lower()}{visit[1:]}"
+    if tool == "move_appointment":
+        return f"Your appointment has been moved. You now have {visit}."
+    done = "has been cancelled" if tool == "cancel_appointment" else "is booked"
+    return f"{visit[:1].upper()}{visit[1:]} {done}."
+
+
 # --- Collaborators ------------------------------------------------------------------------
 
 
@@ -452,6 +477,7 @@ class CallOrchestrator:
         self._end_requested = False  # the agent called `end_call`, or said goodbye and stopped
         self._say_goodbye = False  # the agent hung up without a word to the caller
         self._said_goodbye = False  # the agent's last words, with nothing from the caller since
+        self._untold = ""  # the result of a change the agent has not told the caller yet
         self._out_of_time = False  # past the time-limit handoff deadline
         self._upload_failed = False
         self._caller_silent = False  # ended after the caller stayed silent
@@ -680,8 +706,14 @@ class CallOrchestrator:
                     await self._say(line)
 
     async def _part(self) -> None:
-        """Say goodbye for an agent that hung up without speaking to the caller."""
-        if self._say_goodbye and not self._session_over:
+        """Say what an agent that hung up has left out: the result of the caller's change, and
+        the goodbye when it did not speak to the caller at all."""
+        if self._session_over:
+            return
+        if self._untold:
+            logger.info("Call %s: telling the result the agent left out", self._call_id)
+            await self._speak(f"{self._untold} {GOODBYE_LINE}")
+        elif self._say_goodbye:
             await self._speak(GOODBYE_LINE)
 
     async def _pump_caller_audio(self, audio_in: AsyncIterator[bytes]) -> None:
@@ -786,6 +818,8 @@ class CallOrchestrator:
                 self._responding = False  # the transcript comes at the response's end
                 self._turn("agent", text)
                 self._said_goodbye = _is_goodbye(text)
+                if not _DONE_WORDS.isdisjoint(_words(text)):
+                    self._untold = ""
                 if self._line and _words(text) == self._line:
                     self._line_heard = True
                     self._notify()
@@ -920,6 +954,8 @@ class CallOrchestrator:
             return
         if name in _CHANGE_TOOLS:
             self._pending = None
+            if summary := payload.get("summary"):
+                self._untold = result_line(name, str(summary))
         patient_id = payload.get("patient_id")
         if isinstance(patient_id, int):
             self._patient_id = patient_id

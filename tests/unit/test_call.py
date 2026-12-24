@@ -1534,6 +1534,82 @@ async def test_a_silent_end_call_gets_the_goodbye_line(settings: Settings) -> No
     assert session.conflicts == []
 
 
+CHECKUP = "Checkup with Dr. Lee on Tuesday, January 12 at 10:00 AM"
+
+
+@pytest.mark.parametrize(
+    ("tool", "summary", "result"),
+    [
+        (
+            "cancel_appointment",
+            f"{CHECKUP} (cancelled)",
+            "Your checkup with Dr. Lee on Tuesday, January 12 at 10:00 AM has been cancelled.",
+        ),
+        (
+            "move_appointment",
+            CHECKUP,
+            "Your appointment has been moved. You now have your checkup with Dr. Lee on "
+            "Tuesday, January 12 at 10:00 AM.",
+        ),
+        (
+            "book_appointment",
+            CHECKUP,
+            "Your checkup with Dr. Lee on Tuesday, January 12 at 10:00 AM is booked.",
+        ),
+    ],
+)
+@pytest.mark.parametrize("last_words", [None, "Thank you for calling, goodbye."])
+async def test_a_change_is_told_before_the_call_ends_when_the_agent_did_not_tell_it(
+    settings: Settings, tool: str, summary: str, result: str, last_words: str | None
+) -> None:
+    line = f"{result} {GOODBYE_LINE}"
+    words: list[VoiceEvent] = (
+        [AudioOut(b"\x01\x00"), AgentTranscript(last_words)] if last_words else []
+    )
+    script = [
+        SpeechStarted(),
+        SpeechStopped(),
+        UserTranscript("Yes, go ahead.", final=True),
+        call("c1", tool, {"appointment_id": 3, "confirm_token": "t"}),
+        *words,
+        call("c2", "end_call", {}),
+        *echo(line),
+    ]
+    session = Script(script, hang=True)
+    session.wait_before[len(script) - len(echo(line))] = session.spoken(line)
+    tools = ScriptedTools({tool: [ToolReply({"appointment_id": 3, "summary": summary})]})
+
+    record = await run_call(make(session, settings, tools=tools), FrontDesk(session))
+
+    assert session.said == [line]
+    assert record.outcome == "completed"
+
+
+async def test_a_change_the_agent_told_is_not_told_again(settings: Settings) -> None:
+    """Also after a preview, which changes nothing yet."""
+    session = Script(
+        [
+            call("c1", "cancel_appointment", {"appointment_id": 3, "confirm_token": "t"}),
+            AudioOut(b"\x01\x00"),
+            AgentTranscript("Your checkup on Tuesday has been canceled. Goodbye."),
+            call("c2", "move_appointment", {"appointment_id": 4}),
+            call("c3", "end_call", {}),
+        ],
+        hang=True,
+    )
+    preview = ToolReply({"confirm_token": "t", "summary": "Move the cleaning"})
+    tools = ScriptedTools(
+        {
+            "cancel_appointment": [ToolReply({"summary": f"{CHECKUP} (cancelled)"})],
+            "move_appointment": [preview],
+        }
+    )
+
+    await run_call(make(session, settings, tools=tools), FrontDesk(session))
+
+    assert session.said == []
+
+
 async def test_a_message_taken_after_a_missed_handoff_ends_with_end_call(
     settings: Settings,
 ) -> None:
