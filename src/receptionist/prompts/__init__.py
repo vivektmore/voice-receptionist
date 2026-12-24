@@ -11,6 +11,7 @@ from string import Template
 from receptionist.clinic import CLINIC_TZ, ClinicConfig, Weekday
 
 CLOSURE_HORIZON_DAYS = 60
+CALENDAR_DAYS = 14
 
 
 def render_system_prompt(clinic: ClinicConfig, today: date | None = None) -> str:
@@ -22,10 +23,26 @@ def render_system_prompt(clinic: ClinicConfig, today: date | None = None) -> str
     return template.substitute(
         clinic_name=clinic.name,
         today=_long_date(today),
+        calendar=_calendar(clinic, today),
         hours=_hours(clinic),
         accepted_plans="\n".join(f"- {plan}" for plan in clinic.accepted_plans),
         closures=_closures(clinic, today),
     )
+
+
+def _calendar(clinic: ClinicConfig, today: date) -> str:
+    """The coming two weeks, a day a line: models look a date up far better than they count."""
+    lines = []
+    for ahead in range(CALENDAR_DAYS + 1):
+        day = today + timedelta(days=ahead)
+        notes = [{0: "today", 1: "tomorrow"}.get(ahead, "")]
+        if day in clinic.holidays:
+            notes.append(f"closed, {clinic.holidays[day]}")
+        elif getattr(clinic.hours, Weekday(day.weekday()).name.lower()) is None:
+            notes.append("closed")
+        note = "; ".join(filter(None, notes))
+        lines.append(f"- {day:%A} {day.isoformat()}" + (f" ({note})" if note else ""))
+    return "\n".join(lines)
 
 
 def _hours(clinic: ClinicConfig) -> str:

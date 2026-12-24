@@ -13,7 +13,7 @@ from fakes.fake_voice_session import FakeVoiceSession
 from receptionist import patients
 from receptionist.call import CallOrchestrator, HandoffOutcome, HandoffSummary, clinic_tools
 from receptionist.config import Settings
-from receptionist.db import AuditLog, Call, Patient, Provider, session_scope
+from receptionist.db import Appointment, AuditLog, Call, Patient, Provider, session_scope
 from receptionist.mcp_server import invoke_tool
 from receptionist.voice_session import FunctionCall
 
@@ -158,3 +158,34 @@ def test_the_dispatch_runs_a_tool_at_the_time_it_is_given(
 
     assert today.payload["slots"] == []  # years beyond the booking horizon from today
     assert at_then.payload["slots"][0]["starts_at"].startswith("2030-01-08T")
+
+
+def test_a_call_makes_its_own_keys_so_a_repeated_request_changes_nothing_twice(
+    engine: Engine, settings: Settings, jane_id: int
+) -> None:
+    then = datetime(2030, 1, 7, 14, 0, tzinfo=UTC)
+    call_id = new_call(engine)
+
+    def use(name: str, **arguments: Any) -> dict[str, Any]:
+        reply = invoke_tool(engine, settings, call_id, name, arguments, now=then)
+        assert reply.error_kind is None, reply.payload
+        return reply.payload
+
+    token = use("find_patient", **JANE)["identity_token"]
+    who = {"patient_id": jane_id, "identity_token": token}
+    booking = {**who, "type_code": "checkup", "starts_at": "2030-01-09T10:00:00-05:00"}
+
+    first = use("book_appointment", **booking)
+    again = use("book_appointment", **booking)
+    assert again["appointment_id"] == first["appointment_id"]
+
+    # Given up and wanted back: a new request, not the old one repeated.
+    visit = {**who, "appointment_id": first["appointment_id"]}
+    preview = use("cancel_appointment", **visit)
+    use("cancel_appointment", **visit, confirm_token=preview["confirm_token"])
+    back = use("book_appointment", **booking)
+
+    assert back["appointment_id"] != first["appointment_id"]
+    assert back["status"] == "booked"
+    with session_scope(engine) as session:
+        assert len(session.scalars(select(Appointment)).all()) == 2

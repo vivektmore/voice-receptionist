@@ -28,8 +28,9 @@ forces one (a service error, the same tool failing twice, the time limit). From 
 tool result asks the agent for a response. The agent says the transfer line (unless the
 model already spoke to the caller), and the summary goes to the front desk while the call is
 still up and under the time cap. If the desk answers, the voice session is closed. If nobody
-answers, the agent says so and takes a short message (name, callback number, reason), after
-telling an urgent caller about 911 first; near the time cap it says a closing line instead.
+answers, the agent says so and takes a short message (name, callback number, reason); near the
+time cap it says a closing line instead. An urgent caller is told about 911 before the desk
+rings, and while it rings the agent says a hold line every few seconds.
 
 A silent caller: once the agent's audio has played out, no response is running, no tool
 call is being answered, the caller is not speaking and no handoff is under way, the call
@@ -51,6 +52,7 @@ any argument value, which could be personal data.
 """
 
 import functools
+import itertools
 import logging
 import math
 import re
@@ -116,6 +118,13 @@ CLOSING_LINE = (
     "I'm sorry, nobody at the front desk can take your call right now, and this call has "
     "reached its time limit. Please call us again later. Thank you for calling, goodbye."
 )
+# Said in turn while the front desk rings, so that the caller doesn't think the call is lost.
+# The pause is counted from the end of the last words; two of them fit in a 20 s ring.
+HOLD_LINES = (
+    "I'm still trying the front desk. Please stay on the line.",
+    "Thank you for holding. One more moment, please.",
+)
+HOLD_PAUSE_SECONDS = 5.0
 GOODBYE_LINE = "Thank you for calling. Goodbye!"
 # How long the line stays open after the agent said goodbye without hanging up, so that a
 # caller with one more thing to say still can.
@@ -469,7 +478,7 @@ class CallOrchestrator:
         self._session_error = False
         # The handoff.
         self._handoff_reason: SummaryReason | None = None
-        self._say_transfer_line = False
+        self._handoff_line = ""  # said before the front desk rings
         self._handoff: HandoffSummary | None = None
         self._handoff_outcome: CallOutcome | None = None
         self._taking_message = False
@@ -616,14 +625,12 @@ class CallOrchestrator:
             self._settled = True
             await self._part()
             return
-        if self._say_transfer_line:
-            await self._speak(TRANSFER_LINE)
+        if self._handoff_line:
+            await self._speak(self._handoff_line)
         await self._output.drained()  # the caller hears the agent out before it rings
         self._handoff = self._summary(self._handoff_reason)
-        try:
-            answer = await on_handoff(self._handoff)
-        except Exception as exc:
-            logger.error("Call %s: the handoff failed: %s", self._call_id, type(exc).__name__)
+        answer = await self._ring(on_handoff, self._handoff)
+        if answer is None:
             self._handoff_outcome = "error"
             return
         if answer == "answered":
@@ -637,8 +644,7 @@ class CallOrchestrator:
             return
         if not self._out_of_time:
             self._taking_message = True
-            first = f"{EMERGENCY_LINE} " if self._urgency == "urgent" else ""
-            await self._say(first + MESSAGE_LINE)
+            await self._say(MESSAGE_LINE)
             await self._wait_until(
                 lambda: self._session_over or self._end_requested or self._out_of_time
             )
@@ -646,6 +652,32 @@ class CallOrchestrator:
                 await self._part()
                 return
         await self._speak(CLOSING_LINE)
+
+    async def _ring(
+        self, on_handoff: HandoffSink, summary: HandoffSummary
+    ) -> HandoffOutcome | None:
+        """Ring the front desk, keeping the caller company meanwhile; None if it fails."""
+        answer: HandoffOutcome | None = None
+        async with anyio.create_task_group() as task_group:
+            task_group.start_soon(self._keep_company)
+            try:
+                answer = await on_handoff(summary)
+            except Exception as exc:
+                logger.error("Call %s: the handoff failed: %s", self._call_id, type(exc).__name__)
+            task_group.cancel_scope.cancel()
+        return answer
+
+    async def _keep_company(self) -> None:
+        """Say a hold line after each pause while the front desk rings."""
+        for line in itertools.cycle(HOLD_LINES):
+            await self._wait_until(lambda: not (self._responding or self._caller_speaking))
+            await self._output.drained()
+            await self._clock.sleep(HOLD_PAUSE_SECONDS)
+            if self._session_over:
+                return
+            if not (self._responding or self._caller_speaking):
+                with anyio.CancelScope(shield=True):  # never half a message to the session
+                    await self._say(line)
 
     async def _part(self) -> None:
         """Say goodbye for an agent that hung up without speaking to the caller."""
@@ -922,9 +954,13 @@ class CallOrchestrator:
         if self._handoff_reason is not None or self._settled or self._caller_left:
             return
         self._handoff_reason = reason
-        self._say_transfer_line = say_transfer_line
+        # About 911 before the desk rings: a severe case must not wait for that.
+        lines = [EMERGENCY_LINE] if self._urgency == "urgent" else []
         if say_transfer_line:
-            self._expect(TRANSFER_LINE)
+            lines.append(TRANSFER_LINE)
+        self._handoff_line = " ".join(lines)
+        if lines:
+            self._expect(self._handoff_line)
         logger.warning("Call %s: handing off to the front desk (reason=%s)", self._call_id, reason)
         self._notify()
 

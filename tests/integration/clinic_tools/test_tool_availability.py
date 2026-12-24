@@ -12,10 +12,12 @@ from tool_support import (
     add_appointment,
     availability,
     local,
+    offered,
 )
 
 from receptionist.config import Settings
-from receptionist.errors import RuleViolation
+from receptionist.errors import RuleViolation, WrongWeekday
+from receptionist.handoff_policy import counts_as_failure
 from receptionist.models import (
     AvailabilityRequest,
 )
@@ -87,3 +89,35 @@ def test_check_availability_refuses_a_day_that_has_passed(
 
     with pytest.raises(RuleViolation, match=r"already passed.*check its year"):
         availability(engine, settings, AvailabilityRequest(type_code="checkup", day=yesterday))
+
+
+def test_slots_on_another_day_come_with_a_note_saying_so(
+    engine: Engine, settings: Settings, clinic: Clinic
+) -> None:
+    on_the_day = AvailabilityRequest(type_code="checkup", day=TUESDAY, weekday="tuesday")
+    closed = AvailabilityRequest(type_code="checkup", day=SATURDAY)
+
+    assert offered(engine, settings, on_the_day).note is None
+    note = offered(engine, settings, closed).note
+    assert note is not None
+    assert "no free times on Saturday, January 9" in note
+
+
+def test_a_date_that_is_not_the_day_of_the_week_asked_for_is_refused_with_the_right_one(
+    engine: Engine, settings: Settings, clinic: Clinic
+) -> None:
+    miscounted = AvailabilityRequest(type_code="checkup", day=TUESDAY, weekday="wednesday")
+    with pytest.raises(WrongWeekday) as refused:
+        availability(engine, settings, miscounted)
+    assert refused.value.message == (
+        "2027-01-12 is a Tuesday, not a Wednesday. The nearest Wednesday is 2027-01-06 or "
+        "2027-01-13. Call check_availability again with the date the caller means."
+    )
+    assert not counts_as_failure("WrongWeekday")
+
+    # Never a day that has gone by, or today, which the caller would call today.
+    miscounted = AvailabilityRequest(
+        type_code="checkup", day=NOW.date() + timedelta(days=2), weekday="monday"
+    )
+    with pytest.raises(WrongWeekday, match="The nearest Monday is 2027-01-11\\."):
+        availability(engine, settings, miscounted)

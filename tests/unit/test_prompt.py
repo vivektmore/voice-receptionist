@@ -1,4 +1,5 @@
 import inspect
+import json
 import string
 from datetime import date, datetime
 from importlib.resources import files
@@ -74,6 +75,7 @@ def test_prompt_has_no_user_text_injection_points() -> None:
     )
     assert template.is_valid()
     assert set(template.get_identifiers()) == {
+        "calendar",
         "clinic_name",
         "today",
         "hours",
@@ -191,3 +193,23 @@ def test_tool_descriptions_agree_with_the_prompt() -> None:
     assert "the call itself says goodbye" in tools["end_call"]
     for name in ("move_appointment", "cancel_appointment"):
         assert "without asking the caller to confirm first" in tools[name]
+
+
+def test_prompt_lists_the_coming_days_so_that_the_model_need_not_count() -> None:
+    prompt = render_system_prompt(load_clinic(), today=date(2026, 12, 23))
+
+    for line in (
+        "- Wednesday 2026-12-23 (today)",
+        "- Thursday 2026-12-24 (tomorrow)",
+        "- Friday 2026-12-25 (closed, Christmas Day)",
+        "- Saturday 2026-12-26 (closed)",
+        "- Wednesday 2026-12-30\n",
+        "- Wednesday 2027-01-06\n",
+    ):
+        assert line in prompt
+    assert "2027-01-07" not in prompt
+
+
+def test_the_voice_agent_never_sees_the_idempotency_key() -> None:
+    assert "idempoten" not in render_system_prompt(load_clinic(), today=TODAY).lower()
+    assert "idempoten" not in json.dumps(session_tools()).lower()

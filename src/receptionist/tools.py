@@ -25,11 +25,13 @@ already made and returns the appointment without writing. Registering an existin
 birth date returns that patient.
 """
 
+import hashlib
+import json
 from collections.abc import Callable
 from datetime import UTC, datetime
 from typing import Any
 
-from sqlalchemy import Engine
+from sqlalchemy import Engine, func, select
 from sqlalchemy.orm import Session
 
 from receptionist import appointments, changes, patients
@@ -38,6 +40,7 @@ from receptionist.db import AuditLog, session_scope
 from receptionist.errors import DomainError
 from receptionist.models import (
     AppointmentOut,
+    Availability,
     AvailabilityRequest,
     BookRequest,
     CancelRequest,
@@ -47,7 +50,6 @@ from receptionist.models import (
     PatientOut,
     Preview,
     RegisterPatientRequest,
-    SlotOut,
 )
 
 
@@ -75,9 +77,14 @@ def check_availability(
     req: AvailabilityRequest,
     *,
     now: datetime | None = None,
-) -> list[SlotOut]:
+) -> Availability:
     """Up to five free slots, nearest first; if the day has none, the next days' slots."""
-    args = {"type_code": req.type_code, "day": req.day.isoformat(), "provider": req.provider_name}
+    args = {
+        "type_code": req.type_code,
+        "day": req.day.isoformat(),
+        "weekday": req.weekday,
+        "provider": req.provider_name,
+    }
     return audited(
         session,
         call_id,
@@ -200,6 +207,24 @@ def cancel_appointment(
         args,
         lambda: changes.cancel(session, settings, call_id, req, _at(now)),
     )
+
+
+def call_key(session: Session, call_id: int, tool: str, arguments: dict[str, Any]) -> str:
+    """The idempotency key of a request made on a call: the same for the same request, so an
+    agent that repeats itself changes nothing twice. A move or cancellation in between makes it
+    a new one: the caller may want the time they gave up back."""
+    changes_made = session.scalar(
+        select(func.count())
+        .select_from(AuditLog)
+        .where(
+            AuditLog.call_id == call_id,
+            AuditLog.tool.in_(("move_appointment", "cancel_appointment")),
+            AuditLog.result_status == "ok",
+        )
+    )
+    asked = {name: value for name, value in arguments.items() if not name.endswith("_token")}
+    request = json.dumps([tool, changes_made, asked], sort_keys=True, default=str)
+    return f"call-{call_id}-{hashlib.sha256(request.encode()).hexdigest()[:32]}"
 
 
 # The width of `audit_log.tool`; an unknown tool's name is cut to fit.

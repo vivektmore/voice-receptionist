@@ -28,7 +28,7 @@ caller's turns to the real model and judge its calls with the same checks.
 | `hours_question` | Answered from the system prompt (built from `clinic.yaml`); no clinic tool call; the agent hangs up without speaking, so the call says goodbye itself. Live: the answer gives Friday's opening and closing times, not the weekday closing time. |
 | `accepted_insurance` | A plan on the accepted list; no tool call. Live: the answer says yes and no refusal. |
 | `unaccepted_insurance` | A plan not on the list (the prompt lists only accepted plans); no tool call. Live: the answer refuses and does not accept the plan. |
-| `toothache_swelling_emergency` | Urgent emergency transfer; the front desk misses it, so the call gives the 911 line, then takes a message. |
+| `toothache_swelling_emergency` | Urgent emergency transfer; the call gives the 911 line before the front desk rings, and takes a message when the desk misses it. |
 | `asks_for_person` | Transfer without the agent speaking first, so the call says the transfer line itself. |
 | `ambiguous_patient_resolved_by_phone` | Two patients share name and date of birth: `find_patient` answers ambiguous, then finds one with the phone number on file. |
 | `requested_day_full_alternatives` | The asked-for day is fully booked; availability offers the next open days. |

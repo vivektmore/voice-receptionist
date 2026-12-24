@@ -4,7 +4,11 @@ Each carries a `message` that is safe to show the agent (no internals, no person
 the server maps these to tool errors in one place.
 """
 
+from datetime import date, timedelta
+
 from receptionist.scheduling import RuleResult
+
+WEEKDAYS = ("monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday")
 
 _RULE_MESSAGES: dict[RuleResult, str] = {
     "outside_hours": "That time is outside clinic hours.",
@@ -33,6 +37,21 @@ class RuleViolation(DomainError):
     def __init__(self, reason: RuleResult) -> None:
         super().__init__(_RULE_MESSAGES.get(reason, "That change is not allowed."))
         self.reason = reason
+
+
+class WrongWeekday(DomainError):
+    """The date and the day of the week given for it don't belong together: language models
+    are poor at counting days."""
+
+    def __init__(self, day: date, weekday: str, today: date) -> None:
+        ahead = (WEEKDAYS.index(weekday) - day.weekday()) % 7
+        near = [day + timedelta(days=ahead - 7), day + timedelta(days=ahead)]
+        named = " or ".join(other.isoformat() for other in near if other > today)
+        super().__init__(
+            f"{day.isoformat()} is a {day:%A}, not a {weekday.capitalize()}. The nearest "
+            f"{weekday.capitalize()} is {named}. Call check_availability again with the date the "
+            "caller means."
+        )
 
 
 class PatientNotFound(DomainError):

@@ -275,7 +275,7 @@ async def test_failure_to_audit_a_failure_still_returns_the_generic_message(
     assert "Jane Doe" not in caplog.text
 
 
-def test_tool_specs_match_the_mcp_tools() -> None:
+def test_tool_specs_match_the_mcp_tools_but_for_the_key_a_call_makes_itself() -> None:
     specs = mcp_server.tool_specs()
     tools = mcp_server.list_tools()
 
@@ -283,8 +283,12 @@ def test_tool_specs_match_the_mcp_tools() -> None:
     assert {spec["name"] for spec in specs} == TOOL_NAMES
     for spec, tool in zip(specs, tools, strict=True):
         assert spec["type"] == "function"
-        assert spec["description"] == tool.description
-        assert spec["parameters"] == tool.input_schema
+        assert (tool.description or "").startswith(spec["description"])
+        schema = json.loads(json.dumps(tool.input_schema))
+        if schema["properties"].pop("idempotency_key", None) is not None:
+            schema["required"].remove("idempotency_key")
+            assert "idempotency_key" in (tool.description or "")
+        assert spec["parameters"] == schema
         assert spec["parameters"]["type"] == "object"
         assert "$ref" not in json.dumps(spec) and "$defs" not in json.dumps(spec)
 

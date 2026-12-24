@@ -1,9 +1,9 @@
 name: toothache_swelling_emergency
 description: >
   A caller has a toothache with swelling. The agent tells them it is connecting them and
-  transfers the call as an urgent emergency. Here nobody at the front desk answers, so the
-  call first points the caller to 911 or the emergency room, then takes a message, and the
-  agent ends the call.
+  transfers the call as an urgent emergency. The call points the caller to 911 or the
+  emergency room before the front desk rings. Here nobody answers there, so the agent takes a
+  message and ends the call.
 caller_turns:
   - "I have a terrible toothache and my cheek has started swelling up."
   - "It's Priya Shah, 646 555 0157, about the swelling."

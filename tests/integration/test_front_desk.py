@@ -37,6 +37,7 @@ from fakes.fake_voice_session import FakeVoiceSession
 from receptionist.acs import AcsTokenVerifier
 from receptionist.call import (
     EMERGENCY_LINE,
+    HOLD_LINES,
     MESSAGE_LINE,
     TRANSFER_LINE,
     CallRecord,
@@ -401,7 +402,7 @@ def test_no_answer_in_20s_takes_message_and_marks_missed(
         advance(owner, clock, 20)
         # Call Automation decides the miss: the app's own clock is only a backstop.
         assert fake.cancelled_rings == []
-        assert hooks.sessions[0].said == [GREETING]
+        assert hooks.sessions[0].said == [GREETING, HOLD_LINES[0]]
 
         call_automation_says(  # the 20 s invitation timed out
             owner, answer, keys, "AddParticipantFailed", operationContext=HANDOFF_CONTEXT
@@ -411,7 +412,7 @@ def test_no_answer_in_20s_takes_message_and_marks_missed(
         assert fake.cancelled_rings == []  # nothing left ringing to take back
         [session] = hooks.sessions
         eventually(lambda: ("c2", {"status": "ending"}) in session.function_results, "goodbye")
-        assert session.said == [GREETING, MESSAGE_LINE]
+        assert session.said == [GREETING, HOLD_LINES[0], MESSAGE_LINE]
         advance(owner, clock, 1)  # the goodbye plays out before the call is hung up
         eventually(lambda: fake.hang_ups, "the hang-up")
         with pytest.raises(WebSocketDisconnect):
@@ -498,7 +499,8 @@ def test_missed_handoffs_listed_on_page_load(
     assert client.get("/front-desk.js").status_code == 200
 
 
-def test_emergency_handoff_says_911_line(
+def test_emergency_handoff_says_911_line_before_the_desk_rings(
+    clock: FakeClock,  # before `owner`: the session cookie is signed on the app's clock
     owner: TestClient,
     calling_settings: Settings,
     engine: Engine,
@@ -511,22 +513,27 @@ def test_emergency_handoff_says_911_line(
     with owner.websocket_connect(media, headers=keys.header()) as socket:
         socket.send_text(media_message(FRAME))
         socket.receive_text()
+        [session] = hooks.sessions
+        eventually(lambda: session.said[1:], "the 911 line")
+        assert session.said == [GREETING, EMERGENCY_LINE]
+        assert not control(owner.app).rings
+        advance(owner, clock, 10)  # the fake never says it back, so the call waits this long
         eventually(lambda: control(owner.app).rings, "the ring")
 
         call_automation_says(
             owner, answer, keys, "AddParticipantFailed", operationContext=HANDOFF_CONTEXT
         )
 
-        [session] = hooks.sessions
-        eventually(lambda: session.said[1:], "the agent's line")
+        eventually(lambda: MESSAGE_LINE in session.said, "the message line")
         socket.close()  # the caller hangs up after hearing it
         # Leaving the block would cancel the socket's handler, which a hang-up does not.
+        advance(owner, clock, 1)
         eventually(lambda: hooks.finished, "the finished call")
 
     assert EMERGENCY_LINE == (
         "If this is severe, please call 911 or go to the nearest emergency room."
     )
-    assert session.said == [GREETING, f"{EMERGENCY_LINE} {MESSAGE_LINE}"]
+    assert session.said == [GREETING, EMERGENCY_LINE, MESSAGE_LINE]
     assert control(owner.app).cancelled_rings == []  # Call Automation already gave up
     assert hooks.finished[0].outcome == "missed_handoff"
     status, summary = handoff_row(engine)

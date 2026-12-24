@@ -15,6 +15,7 @@ from receptionist.call import (
     EMERGENCY_LINE,
     GOODBYE_LINE,
     GOODBYE_SILENCE_SECONDS,
+    HOLD_LINES,
     MESSAGE_LINE,
     REPROMPT_LINE,
     SILENCE_CLOSING_LINE,
@@ -40,6 +41,7 @@ from receptionist.voice_session import (
     AgentTranscript,
     AudioOut,
     FunctionCall,
+    ResponseDone,
     ResponseStarted,
     SessionError,
     SpeechStarted,
@@ -688,29 +690,74 @@ async def test_a_missed_handoff_takes_a_message(settings: Settings) -> None:
     assert session.closed
 
 
-async def test_a_missed_emergency_handoff_points_the_caller_to_911_first(
+async def test_an_emergency_caller_hears_about_911_before_the_desk_rings(
     settings: Settings,
 ) -> None:
+    warning = f"{EMERGENCY_LINE} {TRANSFER_LINE}"
     session = Script(
-        [call("c1", "transfer_to_front_desk", EMERGENCY), AgentTranscript(TRANSFER_LINE)],
+        [call("c1", "transfer_to_front_desk", EMERGENCY), AgentTranscript(warning)],
         hang=True,
     )
-    message = f"{EMERGENCY_LINE} {MESSAGE_LINE}"
     desk = FrontDesk(session, answer="missed")
 
     record = await run_call(
         make(session, settings),
         desk,
-        audio_in=caller_leaves_after(session.spoken(message)),
+        audio_in=caller_leaves_after(session.spoken(MESSAGE_LINE)),
     )
 
-    assert session.said == [TRANSFER_LINE, message]
+    assert desk.said_before_handoff == [warning]
+    assert session.said == [warning, MESSAGE_LINE]
     assert EMERGENCY_LINE == (
         "If this is severe, please call 911 or go to the nearest emergency room."
     )
     assert record.outcome == "missed_handoff"
     assert record.handoff is not None
     assert record.handoff.urgency == "urgent"
+
+
+async def test_an_emergency_caller_hears_about_911_also_when_the_agent_announced_the_transfer(
+    settings: Settings,
+) -> None:
+    session = Script(
+        [
+            AudioOut(b"\x01\x00"),  # "I'm connecting you."
+            call("c1", "transfer_to_front_desk", EMERGENCY),
+            AgentTranscript(EMERGENCY_LINE),
+        ],
+        hang=True,
+    )
+    desk = FrontDesk(session, answer="answered")
+
+    await run_call(make(session, settings), desk)
+
+    assert desk.said_before_handoff == [EMERGENCY_LINE]
+
+
+async def test_the_caller_is_kept_company_while_the_desk_rings(settings: Settings) -> None:
+    clock = FakeClock()
+    session = Script(
+        [
+            AudioOut(b"\x01\x00"),  # "Let me connect you."
+            call("c1", "transfer_to_front_desk", ASKED_FOR_PERSON),
+            ResponseDone(),
+            ResponseDone(),
+        ],
+        hang=True,
+    )
+    session.wait_before = {2 + n: session.spoken(line) for n, line in enumerate(HOLD_LINES)}
+    desk = FrontDesk(session, answer="answered", ring=lambda: clock.sleep(12))
+    call_ = Timed(make(session, settings, clock=clock), desk)
+
+    with anyio.fail_after(WAIT):
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(call_)
+            for second in range(13):
+                await clock.advance(1 if second else 0)
+
+    assert session.said == list(HOLD_LINES)  # and nothing more once the desk has answered
+    [record] = call_.records
+    assert record.outcome == "handed_off"
 
 
 async def test_a_missed_time_limit_handoff_ends_politely(settings: Settings) -> None:
@@ -872,7 +919,7 @@ async def test_model_transfer_call_produces_summary(settings: Settings) -> None:
     assert [name for _, name, _ in tools.calls] == ["find_patient", "move_appointment"]
     assert session.function_results[-1] == ("c3", {"status": "transferring"})
     assert session.responded[-1] is False
-    assert session.said == []  # the model told the caller itself
+    assert session.said == [EMERGENCY_LINE]  # the model announced the transfer itself
     [summary] = desk.summaries
     assert summary == HandoffSummary(
         reason="emergency",
@@ -2116,6 +2163,7 @@ async def test_no_re_prompt_once_a_handoff_is_under_way(settings: Settings) -> N
             tg.start_soon(call_)
             await clock.advance(0)
             await clock.advance(40)
-            assert session.said == [GREETING]
+            assert REPROMPT_LINE not in session.said
+            assert set(session.said) <= {GREETING, *HOLD_LINES}
             assert [summary.reason for summary in desk.summaries] == ["asked_for_person"]
             tg.cancel_scope.cancel()
