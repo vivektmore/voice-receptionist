@@ -1,10 +1,12 @@
-"""Request guards for the HTTP API: a per-client rate limit and the automation kill switch."""
+"""Request guards for the HTTP API: a per-client rate limit and the bearer token check."""
 
 from __future__ import annotations
 
+import hmac
 import math
 import threading
 
+from pydantic import SecretStr
 from starlette.requests import Request
 
 WINDOW_SECONDS = 60.0
@@ -43,6 +45,15 @@ class RateLimiter:
             ]
             for k in expired:
                 self._windows.pop(k, None)
+
+
+def bearer_matches(header: str, secret: SecretStr) -> bool:
+    """Whether an Authorization header carries `secret` as its bearer token."""
+    expected = secret.get_secret_value()
+    if not expected.strip():
+        return False  # fail closed: an empty secret must never match an empty token
+    scheme, _, token = header.partition(" ")
+    return scheme.lower() == "bearer" and hmac.compare_digest(token.encode(), expected.encode())
 
 
 def client_key(request: Request, trusted_proxy_hops: int) -> str:

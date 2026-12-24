@@ -35,6 +35,7 @@ FullName = Annotated[
 ]
 Phone = Annotated[str, StringConstraints(max_length=32), AfterValidator(normalize_phone)]
 IdempotencyKey = Annotated[str, StringConstraints(min_length=1, max_length=200)]
+WeekdayName = Literal["monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"]
 ConfirmToken = Annotated[str, StringConstraints(max_length=200)]
 # Optional in the schema so a missing token is refused as an unverified caller (and audited)
 # rather than as a malformed request.
@@ -48,6 +49,7 @@ class _Model(BaseModel):
 class AvailabilityRequest(_Model):
     type_code: AppointmentTypeCode
     day: date
+    weekday: WeekdayName | None = None
     provider_name: Annotated[str, StringConstraints(max_length=100)] | None = None
 
 
@@ -98,6 +100,14 @@ class SlotOut(_Model):
     summary: str
 
 
+class Availability(_Model):
+    """`note` is for the model: without it, slots of another day are offered as if they were
+    on the day the caller asked for."""
+
+    slots: list[SlotOut]
+    note: str | None = None
+
+
 class AppointmentOut(_Model):
     appointment_id: int
     type_code: AppointmentTypeCode
@@ -112,7 +122,8 @@ class PatientMatch(_Model):
     """`patient_id`, `identity_token` and `upcoming` are set only when exactly one patient
     matches. Pass the token with that patient_id to book, move or cancel in this call.
     `next_step` is for the model: with visits to change, it would otherwise ask the caller to
-    confirm before the preview and again after it, whatever the prompt says."""
+    confirm before the preview and again after it, whatever the prompt says; without a match,
+    it would offer to register a patient whose name it misspelled."""
 
     status: Literal["found", "not_found", "ambiguous"]
     patient_id: int | None = None
@@ -130,6 +141,7 @@ class PatientOut(_Model):
     phone: str | None
     created: bool
     identity_token: str
+    next_step: str | None = None
 
 
 class Preview(_Model):

@@ -33,11 +33,17 @@ class Settings(BaseSettings):
 
     database_url: str
     access_key: SecretStr
+    # Opens what a call saved to a tool that tests the receptionist (see `records`). Without it
+    # that address is off.
+    records_token: SecretStr | None = None
 
     acs_connection_string: SecretStr
     # The resource's id, which Call Automation names as the audience of the tokens it signs
     # its callbacks and media connections with. Without it no call is answered.
     acs_resource_id: str | None = None
+    # The ACS identity the receptionist answers as. Without it each process makes its own;
+    # set it when something else has to know the identity in advance, such as a test caller.
+    acs_agent_identity: str | None = Field(default=None, pattern=r"^8:acs:[0-9A-Za-z_-]+$")
     # Phone calls are answered only to this number, and only from the allowed numbers: an
     # empty list lets no phone call through. Both are stored in E.164.
     acs_phone_number: str | None = None
@@ -81,6 +87,19 @@ class Settings(BaseSettings):
                 f"must be at least {MIN_ACCESS_KEY_LENGTH} characters; generate one with "
                 'python -c "import secrets; print(secrets.token_urlsafe(32))"'
             )
+        return value
+
+    @field_validator("records_token")
+    @classmethod
+    def _records_token_is_a_strong_key_of_its_own(
+        cls, value: SecretStr | None, info: ValidationInfo
+    ) -> SecretStr | None:
+        if value is None:
+            return None
+        if len(value.get_secret_value().strip()) < MIN_ACCESS_KEY_LENGTH:
+            raise ValueError(f"must be at least {MIN_ACCESS_KEY_LENGTH} characters")
+        if value == info.data.get("access_key"):
+            raise ValueError("must not be the same as ACCESS_KEY")
         return value
 
     @field_validator("allowed_caller_numbers", mode="before")

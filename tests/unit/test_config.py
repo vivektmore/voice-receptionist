@@ -5,6 +5,8 @@ import pytest
 
 from receptionist.config import Settings, load_settings
 
+REQUIRED_ACCESS_KEY = "test-access-key-test-access-key-test"  # the one in conftest.py
+
 
 def test_load_settings_names_missing_variable(full_env: pytest.MonkeyPatch) -> None:
     full_env.delenv("DATABASE_URL")
@@ -215,3 +217,33 @@ def test_negative_price_is_rejected(full_env: pytest.MonkeyPatch) -> None:
         load_settings()
 
     assert "VOICE_LIVE_TEXT_USD_PER_1M" in str(exc_info.value)
+
+
+def test_the_agent_identity_and_the_records_token_are_optional(
+    full_env: pytest.MonkeyPatch,
+) -> None:
+    settings = load_settings()
+
+    assert settings.acs_agent_identity is None
+    assert settings.records_token is None
+
+
+@pytest.mark.parametrize("identity", ["4:+12125550100", "someone", "8:acs:", "8:acs:a b"])
+def test_an_agent_identity_that_is_not_one_stops_the_app(
+    full_env: pytest.MonkeyPatch, identity: str
+) -> None:
+    full_env.setenv("ACS_AGENT_IDENTITY", identity)
+
+    with pytest.raises(SystemExit, match="Invalid environment variable: ACS_AGENT_IDENTITY"):
+        load_settings()
+
+
+def test_the_records_token_must_be_long_and_not_the_access_key(
+    full_env: pytest.MonkeyPatch,
+) -> None:
+    for token in ("k" * 31, REQUIRED_ACCESS_KEY):
+        full_env.setenv("RECORDS_TOKEN", token)
+        with pytest.raises(SystemExit) as exc_info:
+            load_settings()
+        assert "Invalid environment variable: RECORDS_TOKEN" in str(exc_info.value)
+        assert token not in str(exc_info.value)

@@ -1,6 +1,7 @@
 """Clinic tools against a real Postgres: find_patient and register_patient."""
 
 from datetime import date, timedelta
+from typing import Any
 
 import pytest
 from pydantic import ValidationError
@@ -29,6 +30,7 @@ from receptionist.models import (
     FindPatientRequest,
     RegisterPatientRequest,
 )
+from receptionist.patients import SPELL_NEXT
 
 
 def test_find_patient_matches_name_case_and_spacing_and_lists_upcoming(
@@ -56,7 +58,7 @@ def test_find_patient_wrong_date_of_birth_is_not_found(
     match = find(engine, settings, request)
 
     assert (match.status, match.patient_id, match.upcoming) == ("not_found", None, [])
-    assert match.next_step is None
+    assert match.next_step == SPELL_NEXT
 
 
 def test_find_patient_ambiguous_without_phone(
@@ -186,3 +188,74 @@ def test_phone_accepts_any_us_number_form(phone: str) -> None:
     )
 
     assert request.phone == "+1-212-555-0142"
+
+
+MARLOW = {"date_of_birth": date(1975, 2, 8), "phone": "+1-212-555-0133"}
+
+
+@pytest.fixture
+def marlow_id(engine: Engine, clinic: Clinic) -> int:
+    with session_scope(engine) as session:
+        patient = Patient(full_name="Owen Marlow", **MARLOW)
+        session.add(patient)
+        session.flush()
+        return patient.id
+
+
+def test_a_name_heard_in_another_spelling_is_found_with_the_phone_on_file(
+    engine: Engine, settings: Settings, marlow_id: int
+) -> None:
+    request = FindPatientRequest(full_name="Owen Marlowe", **MARLOW)
+
+    match = find(engine, settings, request)
+
+    assert (match.status, match.patient_id) == ("found", marlow_id)
+
+
+@pytest.mark.parametrize(
+    "heard",
+    [
+        {"full_name": "Owen Marlowe", "date_of_birth": MARLOW["date_of_birth"]},  # no phone yet
+        {"full_name": "Owen Marlowe", **MARLOW, "phone": "+1-212-555-0199"},
+        {"full_name": "Owen Marlowe", **MARLOW, "date_of_birth": date(1975, 2, 9)},
+        {"full_name": "Owen Barlow", **MARLOW},
+        {"full_name": "Marlow", **MARLOW},
+    ],
+)
+def test_another_spelling_is_not_enough_when_anything_else_differs(
+    engine: Engine, settings: Settings, marlow_id: int, heard: dict[str, Any]
+) -> None:
+    match = find(engine, settings, FindPatientRequest(**heard))
+
+    assert match.status == "not_found"
+    assert match.patient_id is None
+    assert match.identity_token is None
+    # The same words whatever is on file, so the answer says nothing about who is a patient.
+    assert match.next_step == SPELL_NEXT
+    assert "spell" in SPELL_NEXT
+
+
+def test_two_patients_whose_names_sound_the_same_are_never_guessed_between(
+    engine: Engine, settings: Settings, marlow_id: int
+) -> None:
+    with session_scope(engine) as session:
+        session.add(Patient(full_name="Owen Marlowe", **MARLOW))
+
+    match = find(engine, settings, FindPatientRequest(full_name="Owen Marllow", **MARLOW))
+
+    assert match.status == "ambiguous"
+    assert match.patient_id is None
+
+
+def test_registering_another_spelling_of_a_patient_returns_that_patient(
+    engine: Engine, settings: Settings, marlow_id: int
+) -> None:
+    request = RegisterPatientRequest(full_name="Owen Marlowe", **MARLOW, idempotency_key="r1")
+
+    patient = run(engine, lambda s: tools.register_patient(s, settings, None, request, now=NOW))
+
+    assert (patient.patient_id, patient.created) == (marlow_id, False)
+    assert patient.full_name == "Owen Marlow"
+    assert patient.phone is None
+    assert patient.next_step is not None
+    assert "find_patient" in patient.next_step

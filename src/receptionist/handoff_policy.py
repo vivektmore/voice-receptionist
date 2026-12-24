@@ -11,20 +11,20 @@ from dataclasses import dataclass, field
 from typing import Literal
 
 from receptionist.config import time_limit_margin
-from receptionist.errors import PatientNotFound, RuleViolation, SlotUnavailable
+from receptionist.errors import PatientNotFound, RuleViolation, SlotUnavailable, WrongWeekday
 
 type HandoffReason = Literal["repeated_failure", "service_error", "time_limit"]
 
 FAILURES_BEFORE_HANDOFF = 2
 
 # Tool errors that are answers to pass on to the caller, not failures: the time was taken, a
-# rule forbids the change, or no record matches. The agent relays them and offers something
-# else, so they never count towards a repeated-failure handoff. Every other error kind
-# (invalid arguments, an unverified caller, a bad confirm token, a missing appointment, an
-# idempotency conflict, an unknown tool, an internal error) counts.
+# rule forbids the change, no record matches, or the date was miscounted (the answer holds the
+# right ones). The agent goes on from them, so they never count towards a repeated-failure
+# handoff. Every other error kind (invalid arguments, an unverified caller, a bad confirm token,
+# a missing appointment, an idempotency conflict, an unknown tool, an internal error) counts.
 # Named from the classes, as tool replies name their error kind, so a rename stays in step.
 RELAYED_OUTCOMES: frozenset[str] = frozenset(
-    error.__name__ for error in (SlotUnavailable, RuleViolation, PatientNotFound)
+    error.__name__ for error in (SlotUnavailable, RuleViolation, PatientNotFound, WrongWeekday)
 )
 
 

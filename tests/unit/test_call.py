@@ -15,6 +15,7 @@ from receptionist.call import (
     EMERGENCY_LINE,
     GOODBYE_LINE,
     GOODBYE_SILENCE_SECONDS,
+    HOLD_LINES,
     MESSAGE_LINE,
     REPROMPT_LINE,
     SILENCE_CLOSING_LINE,
@@ -40,6 +41,7 @@ from receptionist.voice_session import (
     AgentTranscript,
     AudioOut,
     FunctionCall,
+    ResponseDone,
     ResponseStarted,
     SessionError,
     SpeechStarted,
@@ -688,29 +690,74 @@ async def test_a_missed_handoff_takes_a_message(settings: Settings) -> None:
     assert session.closed
 
 
-async def test_a_missed_emergency_handoff_points_the_caller_to_911_first(
+async def test_an_emergency_caller_hears_about_911_before_the_desk_rings(
     settings: Settings,
 ) -> None:
+    warning = f"{EMERGENCY_LINE} {TRANSFER_LINE}"
     session = Script(
-        [call("c1", "transfer_to_front_desk", EMERGENCY), AgentTranscript(TRANSFER_LINE)],
+        [call("c1", "transfer_to_front_desk", EMERGENCY), AgentTranscript(warning)],
         hang=True,
     )
-    message = f"{EMERGENCY_LINE} {MESSAGE_LINE}"
     desk = FrontDesk(session, answer="missed")
 
     record = await run_call(
         make(session, settings),
         desk,
-        audio_in=caller_leaves_after(session.spoken(message)),
+        audio_in=caller_leaves_after(session.spoken(MESSAGE_LINE)),
     )
 
-    assert session.said == [TRANSFER_LINE, message]
+    assert desk.said_before_handoff == [warning]
+    assert session.said == [warning, MESSAGE_LINE]
     assert EMERGENCY_LINE == (
         "If this is severe, please call 911 or go to the nearest emergency room."
     )
     assert record.outcome == "missed_handoff"
     assert record.handoff is not None
     assert record.handoff.urgency == "urgent"
+
+
+async def test_an_emergency_caller_hears_about_911_also_when_the_agent_announced_the_transfer(
+    settings: Settings,
+) -> None:
+    session = Script(
+        [
+            AudioOut(b"\x01\x00"),  # "I'm connecting you."
+            call("c1", "transfer_to_front_desk", EMERGENCY),
+            AgentTranscript(EMERGENCY_LINE),
+        ],
+        hang=True,
+    )
+    desk = FrontDesk(session, answer="answered")
+
+    await run_call(make(session, settings), desk)
+
+    assert desk.said_before_handoff == [EMERGENCY_LINE]
+
+
+async def test_the_caller_is_kept_company_while_the_desk_rings(settings: Settings) -> None:
+    clock = FakeClock()
+    session = Script(
+        [
+            AudioOut(b"\x01\x00"),  # "Let me connect you."
+            call("c1", "transfer_to_front_desk", ASKED_FOR_PERSON),
+            ResponseDone(),
+            ResponseDone(),
+        ],
+        hang=True,
+    )
+    session.wait_before = {2 + n: session.spoken(line) for n, line in enumerate(HOLD_LINES)}
+    desk = FrontDesk(session, answer="answered", ring=lambda: clock.sleep(12))
+    call_ = Timed(make(session, settings, clock=clock), desk)
+
+    with anyio.fail_after(WAIT):
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(call_)
+            for second in range(13):
+                await clock.advance(1 if second else 0)
+
+    assert session.said == list(HOLD_LINES)  # and nothing more once the desk has answered
+    [record] = call_.records
+    assert record.outcome == "handed_off"
 
 
 async def test_a_missed_time_limit_handoff_ends_politely(settings: Settings) -> None:
@@ -872,7 +919,7 @@ async def test_model_transfer_call_produces_summary(settings: Settings) -> None:
     assert [name for _, name, _ in tools.calls] == ["find_patient", "move_appointment"]
     assert session.function_results[-1] == ("c3", {"status": "transferring"})
     assert session.responded[-1] is False
-    assert session.said == []  # the model told the caller itself
+    assert session.said == [EMERGENCY_LINE]  # the model announced the transfer itself
     [summary] = desk.summaries
     assert summary == HandoffSummary(
         reason="emergency",
@@ -1485,6 +1532,82 @@ async def test_a_silent_end_call_gets_the_goodbye_line(settings: Settings) -> No
     assert record.outcome == "completed"
     assert record.transcript[-1].text == GOODBYE_LINE
     assert session.conflicts == []
+
+
+CHECKUP = "Checkup with Dr. Lee on Tuesday, January 12 at 10:00 AM"
+
+
+@pytest.mark.parametrize(
+    ("tool", "summary", "result"),
+    [
+        (
+            "cancel_appointment",
+            f"{CHECKUP} (cancelled)",
+            "Your checkup with Dr. Lee on Tuesday, January 12 at 10:00 AM has been cancelled.",
+        ),
+        (
+            "move_appointment",
+            CHECKUP,
+            "Your appointment has been moved. You now have your checkup with Dr. Lee on "
+            "Tuesday, January 12 at 10:00 AM.",
+        ),
+        (
+            "book_appointment",
+            CHECKUP,
+            "Your checkup with Dr. Lee on Tuesday, January 12 at 10:00 AM is booked.",
+        ),
+    ],
+)
+@pytest.mark.parametrize("last_words", [None, "Thank you for calling, goodbye."])
+async def test_a_change_is_told_before_the_call_ends_when_the_agent_did_not_tell_it(
+    settings: Settings, tool: str, summary: str, result: str, last_words: str | None
+) -> None:
+    line = f"{result} {GOODBYE_LINE}"
+    words: list[VoiceEvent] = (
+        [AudioOut(b"\x01\x00"), AgentTranscript(last_words)] if last_words else []
+    )
+    script = [
+        SpeechStarted(),
+        SpeechStopped(),
+        UserTranscript("Yes, go ahead.", final=True),
+        call("c1", tool, {"appointment_id": 3, "confirm_token": "t"}),
+        *words,
+        call("c2", "end_call", {}),
+        *echo(line),
+    ]
+    session = Script(script, hang=True)
+    session.wait_before[len(script) - len(echo(line))] = session.spoken(line)
+    tools = ScriptedTools({tool: [ToolReply({"appointment_id": 3, "summary": summary})]})
+
+    record = await run_call(make(session, settings, tools=tools), FrontDesk(session))
+
+    assert session.said == [line]
+    assert record.outcome == "completed"
+
+
+async def test_a_change_the_agent_told_is_not_told_again(settings: Settings) -> None:
+    """Also after a preview, which changes nothing yet."""
+    session = Script(
+        [
+            call("c1", "cancel_appointment", {"appointment_id": 3, "confirm_token": "t"}),
+            AudioOut(b"\x01\x00"),
+            AgentTranscript("Your checkup on Tuesday has been canceled. Goodbye."),
+            call("c2", "move_appointment", {"appointment_id": 4}),
+            call("c3", "end_call", {}),
+        ],
+        hang=True,
+    )
+    preview = ToolReply({"confirm_token": "t", "summary": "Move the cleaning"})
+    tools = ScriptedTools(
+        {
+            "cancel_appointment": [ToolReply({"summary": f"{CHECKUP} (cancelled)"})],
+            "move_appointment": [preview],
+        }
+    )
+
+    await run_call(make(session, settings, tools=tools), FrontDesk(session))
+
+    assert session.said == []
 
 
 async def test_a_message_taken_after_a_missed_handoff_ends_with_end_call(
@@ -2116,6 +2239,7 @@ async def test_no_re_prompt_once_a_handoff_is_under_way(settings: Settings) -> N
             tg.start_soon(call_)
             await clock.advance(0)
             await clock.advance(40)
-            assert session.said == [GREETING]
+            assert REPROMPT_LINE not in session.said
+            assert set(session.said) <= {GREETING, *HOLD_LINES}
             assert [summary.reason for summary in desk.summaries] == ["asked_for_person"]
             tg.cancel_scope.cancel()

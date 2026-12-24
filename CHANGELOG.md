@@ -6,11 +6,17 @@ All notable changes to this project are listed here. The format follows [Keep a 
 
 ### Added
 
+- Let an automated caller test the receptionist: a fixed identity to call, test patients, and an address that says what a call saved, off by default
 - Kill switch, rate limit, CodeQL, SBOM and security policy (#28)
 - Email the owner when calls fail (#26)
 
 ### Fixed
 
+- Tell the caller the result of a booking, move or cancellation before hanging up, even when the agent leaves it out
+- Give the 911 line before the front desk rings, and speak to callers on hold
+- Find patients whose name is heard in another spelling, with their date of birth and phone number
+- Refuse a date that is not the weekday the caller asked for
+- Keep the idempotency key away from the voice agent
 - Write server errors as JSON so the failure alert sees them (#27)
 - Check the database in /health and add /live (#23)
 
@@ -116,4 +122,3 @@ All notable changes to this project are listed here. The format follows [Keep a 
 - Scripted conversation scenarios
 - Split the clinic tool tests into one file per tool
 - Project skeleton, settings, health endpoint and CI
-

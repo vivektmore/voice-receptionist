@@ -135,6 +135,7 @@ class Call(Base):
         CheckConstraint(_one_of("recording_status", RecordingState), name="recording_status"),
         Index(None, "started_at"),
         Index(None, "server_call_id"),
+        Index(None, "correlation_id"),
     )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
@@ -150,6 +151,9 @@ class Call(Base):
     # Call Automation's id for the call, which its recording events name: kept here so a
     # recording that is ready after a restart is still matched to its call.
     server_call_id: Mapped[str | None] = mapped_column(String(512))
+    # Azure's id for the call that the caller's side sees too: the reference `records` looks
+    # a call up by.
+    correlation_id: Mapped[str | None] = mapped_column(String(128))
     # The recording's key in the app's recording storage: never a URL.
     recording_key: Mapped[str | None] = mapped_column(String(1024))
     recording_status: Mapped[RecordingState | None] = mapped_column(String(16))

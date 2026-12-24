@@ -17,13 +17,16 @@ from receptionist.clinic import CLINIC_TZ
 from receptionist.config import Settings
 from receptionist.db import Appointment, AppointmentTypeCode, Patient, Provider
 from receptionist.errors import (
+    WEEKDAYS,
     IdempotencyConflict,
     PatientNotFound,
     RuleViolation,
     SlotUnavailable,
+    WrongWeekday,
 )
 from receptionist.models import (
     AppointmentOut,
+    Availability,
     AvailabilityRequest,
     BookRequest,
     SlotOut,
@@ -32,6 +35,10 @@ from receptionist.models import (
 
 MAX_SLOTS = 5
 FALLBACK_DAYS = 3
+NOT_THAT_DAY = (
+    "There are no free times on {day}, the day asked for. Say that first; then offer the slots "
+    "with their day, or another day."
+)
 SCHEDULE_LOCK = 4_101
 TYPE_NAMES: dict[AppointmentTypeCode, str] = {
     "cleaning": "cleaning",
@@ -40,11 +47,13 @@ TYPE_NAMES: dict[AppointmentTypeCode, str] = {
 }
 
 
-def availability(session: Session, req: AvailabilityRequest, now: datetime) -> list[SlotOut]:
+def availability(session: Session, req: AvailabilityRequest, now: datetime) -> Availability:
     """Up to five free slots on `req.day`, nearest first; if it has none, slots from the
-    next three days that have any, never beyond the booking horizon."""
+    next three days that have any, never beyond the booking horizon, and a note saying so."""
     today = now.astimezone(CLINIC_TZ).date()
-    if req.day < now.astimezone(CLINIC_TZ).date():
+    if req.weekday is not None and WEEKDAYS[req.day.weekday()] != req.weekday:
+        raise WrongWeekday(req.day, req.weekday, today)
+    if req.day < today:
         raise RuleViolation("day_passed")
     last_day = (now + scheduling.BOOKING_HORIZON).astimezone(CLINIC_TZ).date()
     roster = _roster(session)
@@ -57,6 +66,7 @@ def availability(session: Session, req: AvailabilityRequest, now: datetime) -> l
         return [s for s in slots if wanted in normalize_name(s.provider_name).casefold()]
 
     slots = on(req.day)
+    note = None if slots else NOT_THAT_DAY.format(day=f"{req.day:%A, %B} {req.day.day}")
     day, days_found = max(req.day + timedelta(days=1), today), 0
     while not slots and day <= last_day and days_found < FALLBACK_DAYS:
         found = on(day)
@@ -64,16 +74,19 @@ def availability(session: Session, req: AvailabilityRequest, now: datetime) -> l
             slots.extend(found)
             days_found += 1
         day += timedelta(days=1)
-    return [
-        SlotOut(
-            starts_at=slot.start.astimezone(CLINIC_TZ),
-            ends_at=slot.end.astimezone(CLINIC_TZ),
-            provider_id=slot.provider_id,
-            provider_name=slot.provider_name,
-            summary=f"{when(slot.start)} with {slot.provider_name}",
-        )
-        for slot in slots[:MAX_SLOTS]
-    ]
+    return Availability(
+        slots=[
+            SlotOut(
+                starts_at=slot.start.astimezone(CLINIC_TZ),
+                ends_at=slot.end.astimezone(CLINIC_TZ),
+                provider_id=slot.provider_id,
+                provider_name=slot.provider_name,
+                summary=f"{when(slot.start)} with {slot.provider_name}",
+            )
+            for slot in slots[:MAX_SLOTS]
+        ],
+        note=note,
+    )
 
 
 def book(

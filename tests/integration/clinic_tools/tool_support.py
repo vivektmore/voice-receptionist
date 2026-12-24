@@ -19,6 +19,7 @@ from receptionist.db import (
 )
 from receptionist.models import (
     AppointmentOut,
+    Availability,
     AvailabilityRequest,
     BookRequest,
     CancelRequest,
@@ -116,6 +117,10 @@ def audit_rows(engine: Engine) -> list[AuditLog]:
 
 
 def availability(engine: Engine, settings: Settings, request: AvailabilityRequest) -> list[SlotOut]:
+    return offered(engine, settings, request).slots
+
+
+def offered(engine: Engine, settings: Settings, request: AvailabilityRequest) -> Availability:
     return run(engine, lambda s: tools.check_availability(s, settings, None, request, now=NOW))
 
 

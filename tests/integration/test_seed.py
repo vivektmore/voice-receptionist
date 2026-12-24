@@ -153,3 +153,49 @@ def test_seed_twice_leaves_the_same_data(seeded: Engine, seed_module: ModuleType
 
     assert counts(seeded) == first_counts
     assert snapshot() == first
+
+
+def test_test_callers_get_a_visit_each_on_known_days(
+    engine: Engine, seed_module: ModuleType
+) -> None:
+    with session_scope(engine) as session:
+        seed_module.seed(session, TODAY, test_callers=True)
+
+    with session_scope(engine) as session:
+        rows = session.execute(
+            select(Patient.full_name, Appointment.type_code, Appointment.starts_at)
+            .join(Appointment, Appointment.patient_id == Patient.id)
+            .where(Patient.full_name.in_([caller.name for caller in seed_module.TEST_CALLERS]))
+        ).all()
+
+    visits = {
+        name: (code, at.astimezone(CLINIC_TZ).strftime("%A %H:%M")) for name, code, at in rows
+    }
+    assert len(rows) == len(visits) == 5  # nobody has a second visit to confuse a check
+    assert visits["Maya Thornton"] == ("checkup", "Tuesday 09:00")
+    assert visits["Tom Ashby"] == ("cleaning", "Thursday 14:00")
+    # Far enough ahead to be changed: the clinic refuses changes less than 24 hours before.
+    assert all(at.date() >= TODAY + timedelta(days=3) for _, _, at in rows)
+    assert counts(engine)[1] == 45
+
+
+@pytest.mark.parametrize("today", [date(2026, 12, 21) + timedelta(days=n) for n in range(14)])
+def test_test_callers_are_never_booked_on_a_closed_day_or_twice(
+    engine: Engine, seed_module: ModuleType, today: date
+) -> None:
+    with session_scope(engine) as session:
+        seed_module.seed(session, today, test_callers=True)
+
+    with session_scope(engine) as session:
+        appointments = session.scalars(select(Appointment)).all()
+    by_provider: dict[int, list[tuple[datetime, datetime]]] = {}
+    for appointment in appointments:
+        assert appointment.starts_at.astimezone(CLINIC_TZ).date() not in HOLIDAYS
+        span = (appointment.starts_at, appointment.ends_at)
+        by_provider.setdefault(appointment.provider_id, []).append(span)
+    for spans in by_provider.values():
+        assert all(end <= start for (_, end), (start, _) in itertools.pairwise(sorted(spans)))
+
+
+def test_test_callers_are_left_out_unless_asked_for(seeded: Engine) -> None:
+    assert counts(seeded)[1] == 40

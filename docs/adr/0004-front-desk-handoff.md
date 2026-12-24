@@ -14,7 +14,8 @@ front desk page as a missed handoff.
 ## Decision
 Ring the front desk into the existing call with Call Automation's Add Participant, with an
 invitation timeout of `HANDOFF_RING_SECONDS`, while the app stays on the call and the agent
-keeps the caller company. Call Automation's answer decides the ring; the app's own clock is
+keeps the caller company with a line every few seconds. An urgent caller hears about 911 before
+the ring starts, not after it. Call Automation's answer decides the ring; the app's own clock is
 only a backstop a few seconds later. When the desk answers, the voice session closes and the
 app leaves the call, so the caller and the desk talk on their own. When nobody answers, the
 agent takes the message and the handoff is stored as missed with its summary.

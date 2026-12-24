@@ -3,7 +3,7 @@
 import pytest
 
 from receptionist.config import HANDOFF_RING_GRACE_SECONDS
-from receptionist.errors import PatientNotFound, RuleViolation, SlotUnavailable
+from receptionist.errors import PatientNotFound, RuleViolation, SlotUnavailable, WrongWeekday
 from receptionist.handoff_policy import (
     RELAYED_OUTCOMES,
     CallState,
@@ -105,8 +105,8 @@ def test_other_errors_count_as_failures(kind: str) -> None:
     assert counts_as_failure(kind)
 
 
-def test_relayed_outcomes_are_exactly_the_three_business_answers() -> None:
+def test_relayed_outcomes_are_exactly_the_answers_the_agent_can_go_on_from() -> None:
     # Named after the error classes, as tool replies name their error kind.
-    relayed = (SlotUnavailable, RuleViolation, PatientNotFound)
+    relayed = (SlotUnavailable, RuleViolation, PatientNotFound, WrongWeekday)
 
     assert frozenset(error.__name__ for error in relayed) == RELAYED_OUTCOMES

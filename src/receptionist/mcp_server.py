@@ -19,7 +19,6 @@ key (`Authorization: Bearer <ACCESS_KEY>`), not part of a phone or browser call.
 transport is stateless and answers in JSON, so any replica can serve any request.
 """
 
-import hmac
 import importlib.metadata
 import json
 import logging
@@ -53,6 +52,7 @@ from receptionist import tools
 from receptionist.config import Settings, load_settings
 from receptionist.db import make_engine
 from receptionist.errors import DomainError, InvalidArguments, UnknownTool
+from receptionist.guards import bearer_matches
 from receptionist.models import (
     AvailabilityRequest,
     BookRequest,
@@ -60,7 +60,6 @@ from receptionist.models import (
     FindPatientRequest,
     MoveRequest,
     RegisterPatientRequest,
-    SlotOut,
 )
 
 logger = logging.getLogger(__name__)
@@ -79,10 +78,10 @@ _CONFIRM_STEP = (
     "change, without asking the caller to confirm first: nothing changes, and you get a "
     "confirm_token and a summary. Read the summary to the caller and ask them to confirm. "
     "Only after they say yes, call it again with the same arguments plus that confirm_token "
-    "(valid for five minutes). If they say no, do not call it again. "
+    "(valid for five minutes). If they say no, do not call it again."
 )
 _RETRY_KEY = (
-    "idempotency_key: a fresh unique string for each new request; reuse it only to retry the "
+    " idempotency_key: a fresh unique string for each new request; reuse it only to retry the "
     "same request."
 )
 
@@ -99,7 +98,8 @@ DESTRUCTIVE_WRITE = ToolAnnotations(
     read_only_hint=False, destructive_hint=True, idempotent_hint=True, open_world_hint=False
 )
 
-type ToolResult = BaseModel | list[SlotOut]
+
+KEY = "idempotency_key"
 
 
 class ToolRun(Protocol):
@@ -114,7 +114,7 @@ class ToolRun(Protocol):
         /,
         *,
         now: datetime | None = None,
-    ) -> ToolResult: ...
+    ) -> BaseModel: ...
 
 
 @dataclass(frozen=True)
@@ -132,6 +132,19 @@ class ClinicTool:
         """The request model's JSON Schema (plain: the request models nest no models)."""
         return self.request.model_json_schema()
 
+    @property
+    def takes_a_key(self) -> bool:
+        return KEY in self.request.model_fields
+
+    @property
+    def parameters_on_a_call(self) -> dict[str, Any]:
+        """The same without the idempotency key, which `invoke_tool` makes on a call: the voice
+        agent has no use for it, and has talked to a caller about it."""
+        schema = self.parameters
+        schema["properties"] = {k: v for k, v in schema["properties"].items() if k != KEY}
+        schema["required"] = [name for name in schema.get("required", []) if name != KEY]
+        return schema
+
 
 TOOLS: tuple[ClinicTool, ...] = (
     ClinicTool(
@@ -140,10 +153,12 @@ TOOLS: tuple[ClinicTool, ...] = (
             "Find free appointment times. Use it whenever the caller wants to book or move a "
             "visit, before offering any time. type_code: cleaning (with a hygienist), checkup "
             "or emergency_exam (with a dentist). day: the date wanted, YYYY-MM-DD, clinic "
-            "time (America/New_York). provider_name: only if the caller asks for someone. "
-            "Returns up to five slots, nearest first; if that day has none, slots on the next "
-            "open days. Offer the slots' summaries and pass the chosen slot's starts_at "
-            "unchanged to book_appointment or move_appointment."
+            "time (America/New_York). weekday: the day of the week that date must be; always "
+            "give it when the caller named a day of the week. provider_name: only if the "
+            "caller asks for someone. Returns up to five slots, nearest first; if that day has "
+            "none, slots on the next open days and a note: tell the caller so. Offer the slots' "
+            "summaries and pass the chosen slot's starts_at unchanged to book_appointment or "
+            "move_appointment."
         ),
         request=AvailabilityRequest,
         run=tools.check_availability,
@@ -158,8 +173,7 @@ TOOLS: tuple[ClinicTool, ...] = (
             "returns patient_id, identity_token (valid for ten minutes) and their upcoming "
             "appointments; keep patient_id and identity_token for book_appointment, "
             "move_appointment and cancel_appointment. status ambiguous: ask for the phone "
-            "number on file and call again with phone. status not_found: check the spelling "
-            "and birth date with the caller, or offer register_patient."
+            "number on file and call again with phone. status not_found: do what next_step says."
         ),
         request=FindPatientRequest,
         run=tools.find_patient,
@@ -171,8 +185,7 @@ TOOLS: tuple[ClinicTool, ...] = (
             "Register a new patient, after find_patient found no match. Needs the caller's "
             "full name, date of birth (YYYY-MM-DD) and a US phone number with area code. If "
             "the name and birth date are already on file it returns that patient instead "
-            "(created false). Returns patient_id and identity_token for book_appointment. "
-            + _RETRY_KEY
+            "(created false). Returns patient_id and identity_token for book_appointment."
         ),
         request=RegisterPatientRequest,
         run=tools.register_patient,
@@ -184,8 +197,7 @@ TOOLS: tuple[ClinicTool, ...] = (
             "Book a visit for an identified patient, at a time check_availability offered. "
             + _IDENTIFIED_FIRST
             + "starts_at: the slot's starts_at, unchanged. provider_id: only to keep the "
-            "provider of the slot the caller chose. Read the returned summary to the caller. "
-            + _RETRY_KEY
+            "provider of the slot the caller chose. Read the returned summary to the caller."
         ),
         request=BookRequest,
         run=tools.book_appointment,
@@ -199,7 +211,6 @@ TOOLS: tuple[ClinicTool, ...] = (
             + _IDENTIFIED_FIRST
             + "appointment_id: from find_patient's upcoming appointments. "
             + _CONFIRM_STEP
-            + _RETRY_KEY
         ),
         request=MoveRequest,
         run=tools.move_appointment,
@@ -212,7 +223,6 @@ TOOLS: tuple[ClinicTool, ...] = (
             + _IDENTIFIED_FIRST
             + "appointment_id: from find_patient's upcoming appointments. "
             + _CONFIRM_STEP
-            + _RETRY_KEY
         ),
         request=CancelRequest,
         run=tools.cancel_appointment,
@@ -251,7 +261,7 @@ def tool_specs() -> list[FunctionSpec]:
             "type": "function",
             "name": tool.name,
             "description": tool.description,
-            "parameters": tool.parameters,
+            "parameters": tool.parameters_on_a_call,
         }
         for tool in TOOLS
     ]
@@ -262,7 +272,7 @@ def list_tools() -> list[Tool]:
     return [
         Tool(
             name=tool.name,
-            description=tool.description,
+            description=tool.description + (_RETRY_KEY if tool.takes_a_key else ""),
             input_schema=tool.parameters,
             annotations=tool.annotations,
         )
@@ -287,9 +297,12 @@ def invoke_tool(
         if tool is None:
             tools.reject_unknown_tool(session, call_id, name)
             raise UnknownTool(name)
+        given = arguments
+        if call_id is not None and tool.takes_a_key and KEY not in given:
+            given = {**given, KEY: tools.call_key(session, call_id, name, given)}
         # Validation runs inside the unit of work so that a refused call is audited too.
         try:
-            request = tool.request.model_validate(arguments)
+            request = tool.request.model_validate(given)
         except ValidationError as exc:
             fields = sorted({str(error["loc"][0]) for error in exc.errors() if error["loc"]})
             tools.reject_arguments(session, call_id, name, fields)
@@ -369,20 +382,13 @@ class RequireAccessKey:
         self._key = access_key
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
-        if self._authorized(Headers(scope=scope).get("authorization", "")):
+        if bearer_matches(Headers(scope=scope).get("authorization", ""), self._key):
             await self._app(scope, receive, send)
             return
         response = JSONResponse(
             {"error": "unauthorized"}, status_code=401, headers={"WWW-Authenticate": "Bearer"}
         )
         await response(scope, receive, send)
-
-    def _authorized(self, header: str) -> bool:
-        expected = self._key.get_secret_value()
-        if not expected.strip():
-            return False  # fail closed: an empty key must never match an empty token
-        scheme, _, token = header.partition(" ")
-        return scheme.lower() == "bearer" and hmac.compare_digest(token.encode(), expected.encode())
 
 
 def main() -> None:
@@ -409,9 +415,7 @@ def describe_invalid_arguments(exc: ValidationError) -> str:
     return "; ".join(problems)
 
 
-def _dump(result: ToolResult) -> dict[str, Any]:
-    if isinstance(result, list):
-        return {"slots": [slot.model_dump(mode="json") for slot in result]}
+def _dump(result: BaseModel) -> dict[str, Any]:
     return result.model_dump(mode="json")
 
 
