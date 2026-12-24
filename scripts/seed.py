@@ -206,8 +206,9 @@ def main() -> None:
     with session_scope(engine) as session:
         seed(session, datetime.now(CLINIC_TZ).date(), test_callers=test_callers)
     engine.dispose()
-    extra = len(TEST_CALLERS) if test_callers else 0
-    print(f"Seeded {PATIENT_COUNT + extra} patients and {APPOINTMENT_COUNT + extra} appointments.")
+    print(f"Seeded {PATIENT_COUNT} patients and {APPOINTMENT_COUNT} appointments.")
+    if test_callers:
+        print("Added the test callers, each with one visit.")
 
 
 if __name__ == "__main__":
