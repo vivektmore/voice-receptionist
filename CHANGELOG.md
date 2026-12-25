@@ -4,6 +4,8 @@ All notable changes to this project are listed here. The format follows [Keep a 
 
 ## [Unreleased]
 
+## [1.1.0] - 2026-12-25
+
 ### Added
 
 - Let an automated caller test the receptionist: a fixed identity to call, test patients, and an address that says what a call saved, off by default
